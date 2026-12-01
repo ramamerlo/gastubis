@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Versión del release (ej: 1.0.0)'
+        description: 'Versión del release (ej: 0.2.4)'
         required: true
-        default: '1.0.0'
+        default: '0.2.4'
 
 permissions:
   contents: write
@@ -51,11 +51,18 @@ jobs:
       - name: Build Inno Setup Installer
         shell: pwsh
         run: |
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
+          $iscc = @(
+            (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+
+          if (-not $iscc) {
             choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           }
           & $iscc "/DMyAppVersion=${{ steps.ver.outputs.version }}" installer\Gastubis.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Create GitHub Release with Installer
         if: startsWith(github.ref, 'refs/tags/v')
