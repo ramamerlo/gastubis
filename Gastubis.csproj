@@ -10,7 +10,7 @@
     <RootNamespace>Gastubis</RootNamespace>
     <AssemblyName>Gastubis</AssemblyName>
     <ApplicationIcon>Assets\gastubis.ico</ApplicationIcon>
-    <Version>0.2.4</Version>
+    <Version>0.2.5</Version>
     <AssemblyTitle>Gastubis</AssemblyTitle>
     <Product>Gastubis</Product>
     <Company>Gastubis</Company>
