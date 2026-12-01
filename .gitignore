@@ -1,0 +1,19 @@
+# Build artifacts
+bin/
+obj/
+publish/
+release/
+*.user
+*.suo
+*.cache
+
+# Local user databases (never commit personal financial data!)
+*.db
+*.db-wal
+*.db-shm
+
+# IDE & OS
+.vs/
+.vscode/
+Thumbs.db
+Desktop.ini

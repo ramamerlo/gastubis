@@ -1,0 +1,2625 @@
+@inject GastubisService Service
+@inject IJSRuntime JS
+@using System.Text.Json
+@using System.Globalization
+
+<div class="app-shell" @onkeydown="HandleGlobalKeyDown" tabindex="-1">
+    <!-- TOPBAR -->
+    <header class="topbar">
+        <div class="brand-group">
+            <div class="brand-logo" title="Por favor, no le digan a nadie cómo vivo...">
+                <img src="logo.png" alt="Gastubis Logo" />
+            </div>
+            <div class="brand-title">
+                <h1>Gastubis</h1>
+                <p>Control de gastos, división por sueldo o partes iguales, reservas y shoots en calendario</p>
+            </div>
+        </div>
+
+        <div class="kbd-hints">
+            <span class="kbd-pill"><kbd>↑</kbd><kbd>↓</kbd> Seleccionar</span>
+            <span class="kbd-pill"><kbd>Espacio</kbd> Tildar pago</span>
+            <span class="kbd-pill"><kbd>Enter</kbd> o <b>Click</b> Ver adentro</span>
+            <span class="kbd-pill"><kbd>Esc</kbd> Cerrar</span>
+        </div>
+
+        <div class="month-nav">
+            <button class="btn btn-sm" @onclick="PrevMonth" title="Mes anterior">◀</button>
+            <div class="month-label">@CurrentMonthLabel</div>
+            <button class="btn btn-sm" @onclick="NextMonth" title="Mes siguiente">▶</button>
+            <button class="btn btn-sm" @onclick="GoToToday">Hoy</button>
+        </div>
+    </header>
+
+    <!-- BANNER DE NUEVO MES: CARGAR INGRESOS DEL MES -->
+    @if ((!HasConfiguredIncomesForMonth || ShowMonthlyIncomeEditor) && ActivePeople.Count > 0)
+    {
+        <section class="month-income-banner">
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+                <div>
+                    <div style="font-size: 1.02rem; font-weight: 800; color: #e0e7ff;">
+                        @(!HasConfiguredIncomesForMonth
+                            ? $"📅 Nuevo mes: {CurrentMonthLabel} — Cargá los ingresos de este mes"
+                            : $"✏️ Actualizar ingresos de {CurrentMonthLabel}")
+                    </div>
+                    <p style="font-size: 0.8rem; color: var(--text-muted); margin-top: 2px;">
+                        Cada mes tiene sus propios sueldos. Los gastos asignados a <b>@CurrentMonthLabel</b> se descuentan automáticamente de estos ingresos sin modificar meses anteriores.
+                    </p>
+                </div>
+                <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                    @if (PreviousMonthIncomes.Values.Any(v => v > 0))
+                    {
+                        <button class="btn btn-sm btn-amber" @onclick="FillDraftFromPreviousMonth" title="Completar con los sueldos del mes anterior para ajustar si hace falta">
+                            📋 Traer del mes anterior
+                        </button>
+                    }
+                    @if (HasConfiguredIncomesForMonth)
+                    {
+                        <button class="btn btn-sm" @onclick="() => ShowMonthlyIncomeEditor = false">Cerrar ✕</button>
+                    }
+                </div>
+            </div>
+
+            <div class="form-row" style="align-items: end; margin-bottom: 0;">
+                @foreach (var person in ActivePeople)
+                {
+                    var personId = person.Id;
+                    var prevRef = PreviousMonthIncomes.TryGetValue(personId, out var pv) ? pv : 0m;
+                    <div>
+                        <label class="form-label" style="display: flex; align-items: center; gap: 6px;">
+                            <span class="dot" style="width: 9px; height: 9px; background: @person.ColorHex"></span>
+                            <span>@person.Name (@CurrentMonthShort)</span>
+                            @if (prevRef > 0)
+                            {
+                                <span style="font-weight: 400; color: var(--text-muted);">(ant: @FormatCurrency(prevRef))</span>
+                            }
+                        </label>
+                        <input class="input"
+                               type="number"
+                               step="1000"
+                               value="@GetDraftIncome(personId)"
+                               @oninput="(e) => SetDraftIncome(personId, e)"
+                               @onkeydown="HandleMonthlyIncomeEditorKeyDown"
+                               placeholder="Ingresá el sueldo de este mes..." />
+                    </div>
+                }
+                <div>
+                    <button class="btn btn-primary" style="width: 100%; justify-content: center;" @onclick="SaveMonthlyIncomesAsync">
+                        💾 Guardar ingresos de @CurrentMonthShort
+                    </button>
+                </div>
+            </div>
+        </section>
+    }
+
+    <!-- KPI STRIP -->
+    <section class="kpi-strip">
+        <div class="kpi-box">
+            <div class="kpi-label">Ingresos (@CurrentMonthShort)</div>
+            <div class="kpi-value" style="color: #818cf8;">@FormatCurrency(TotalActiveIncome)</div>
+            <div class="kpi-sub">
+                @if (!HasConfiguredIncomesForMonth)
+                {
+                    <span style="color: #fbbf24; font-weight: 600;">⚠ Faltan cargar los sueldos de @CurrentMonthShort</span>
+                }
+                else
+                {
+                    <span>@ActivePeople.Count personas compartiendo este mes</span>
+                }
+            </div>
+        </div>
+        <div class="kpi-box">
+            <div class="kpi-label">Gastos de @CurrentMonthShort</div>
+            <div class="kpi-value" style="color: #fbbf24;">@FormatCurrency(TotalMonthExpenses)</div>
+            <div class="kpi-sub">
+                <span style="color: #34d399;">✓ Pago: <b>@FormatCurrency(TotalActuallyPaidMonth)</b></span>
+                ·
+                <span style="color: #fbbf24;">⏳ A pagar: <b>@FormatCurrency(TotalPendingToPayMonth)</b></span>
+            </div>
+        </div>
+        <div class="kpi-box">
+            <div class="kpi-label">Saldo Disponible (@CurrentMonthShort)</div>
+            <div class="kpi-value" style="color: @(RemainingCombined >= 0 ? "#34d399" : "#f87171")">
+                @FormatCurrency(RemainingCombined)
+            </div>
+            <div class="kpi-sub">
+                @(TotalActiveIncome > 0
+                    ? $"Descontado {Math.Round((EffectiveTotalForSplit / TotalActiveIncome) * 100m, 1)}% del ingreso de {CurrentMonthShort}"
+                    : "Cargá los ingresos del mes para ver saldo")
+            </div>
+        </div>
+        <div class="kpi-box">
+            <div class="kpi-label">Reservas Futuras (@CurrentMonthShort)</div>
+            <div class="kpi-value" style="color: #c084fc;">@FormatCurrency(TotalReservedMonth)</div>
+            <div class="kpi-sub">Global reservado: @FormatCurrency(AllReservedExpenses.Sum(e => e.TotalAmount))</div>
+        </div>
+        <div class="kpi-box">
+            <div class="kpi-label">🐷 Ahorros Acumulados</div>
+            <div class="kpi-value" style="color: #38bdf8;">@FormatCurrency(TotalSavedArs)</div>
+            <div class="kpi-sub">
+                @(TotalSavedUsd > 0 ? $"+ {FormatGoalCurrency(TotalSavedUsd, "USD")} en {SavingsGoals.Count} objetivos" : $"{SavingsGoals.Count} objetivos de ahorro activos")
+            </div>
+        </div>
+    </section>
+
+    <!-- NAVIGATION TABS -->
+    <nav class="nav-tabs">
+        <button class="tab-btn @(ActiveTab == "gastos" ? "active" : "")" @onclick='() => SetTab("gastos")'>
+            📋 Gastos del Mes y Sub-Gastos (@MonthExpenses.Count)
+        </button>
+        <button class="tab-btn @(ActiveTab == "ahorros" ? "active" : "")" @onclick='() => SetTab("ahorros")'>
+            🐷 Ahorros y Objetivos (@SavingsGoals.Count)
+        </button>
+        <button class="tab-btn @(ActiveTab == "calendario" ? "active" : "")" @onclick='() => SetTab("calendario")'>
+            📸 Shoots Mensuales y Calendario (@Shoots.Count)
+        </button>
+        <button class="tab-btn @(ActiveTab == "reservas" ? "active" : "")" @onclick='() => SetTab("reservas")'>
+            ⏳ Reservas de Gastos Futuros (@AllReservedExpenses.Count)
+        </button>
+    </nav>
+
+    <!-- MAIN DASHBOARD GRID -->
+    <div class="dashboard-grid">
+        <!-- LEFT COLUMN: SUELDOS Y COMPARATIVA DE DIVISIÓN -->
+        <aside>
+            <div class="card">
+                <div class="card-header">
+                    <div class="card-title">🤝 Sueldos de @CurrentMonthShort</div>
+                    <div style="display: flex; gap: 6px;">
+                        <button class="btn btn-sm" @onclick="OpenMonthlyIncomeEditor" title="Actualizar los ingresos de este mes">
+                            ✏️ Sueldos
+                        </button>
+                        <button class="btn btn-sm btn-primary" @onclick="ToggleAddPersonForm">
+                            @(ShowPersonForm ? "Cerrar" : "+ Persona")
+                        </button>
+                    </div>
+                </div>
+
+                <p style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 10px;">
+                    A medida que cargás gastos en <b>@CurrentMonthLabel</b>, se descuentan automáticamente del ingreso de cada uno para este mes (<b>% equitativo</b> o <b>50/50</b>).
+                </p>
+
+                <!-- Proportional Bar -->
+                @if (PersonSummaries.Count > 0 && TotalActiveIncome > 0)
+                {
+                    <div class="split-bar-track" title="Proporción del sueldo combinado de @CurrentMonthLabel">
+                        @foreach (var p in PersonSummaries)
+                        {
+                            <div style="width: @(p.IncomePercentage.ToString(CultureInfo.InvariantCulture))%; background: @p.ColorHex;"
+                                 title="@p.Name: @p.IncomePercentage% del ingreso total de @CurrentMonthLabel"></div>
+                        }
+                    </div>
+                }
+
+                @if (TotalReservedMonth > 0)
+                {
+                    <div style="margin-bottom: 12px; display: flex; align-items: center; gap: 8px; font-size: 0.82rem; padding: 8px 10px; border-radius: 8px; background: rgba(168, 85, 247, 0.12); border: 1px solid rgba(168, 85, 247, 0.35);">
+                        <input type="checkbox" id="chkIncludeReserved" @bind="IncludeReservedInSummary" style="width: 16px; height: 16px; cursor: pointer;" />
+                        <label for="chkIncludeReserved" style="cursor: pointer; color: #e9d5ff;">
+                            Descontar reservas futuras de @CurrentMonthShort (<b>@FormatCurrency(TotalReservedMonth)</b>)
+                        </label>
+                    </div>
+                }
+
+                @if (ShowPersonForm)
+                {
+                    <div style="background: rgba(15,23,42,0.85); border: 1px solid var(--border-focus); border-radius: 10px; padding: 12px; margin-bottom: 12px;">
+                        <div style="font-weight: 700; font-size: 0.85rem; margin-bottom: 8px;">
+                            @(EditingPerson.Id == 0 ? $"Agregar Persona / Ingreso ({CurrentMonthShort})" : $"Editar a {EditingPerson.Name} ({CurrentMonthShort})")
+                        </div>
+                        <div class="form-row">
+                            <div>
+                                <label class="form-label">Nombre (ej. Mi Sueldo, Pareja)</label>
+                                <input class="input" @bind="EditingPerson.Name" placeholder="Nombre..." />
+                            </div>
+                            <div>
+                                <label class="form-label">Ingreso de @CurrentMonthShort ($)</label>
+                                <input class="input" type="number" step="1000" @bind="EditingPerson.MonthlyIncome" />
+                            </div>
+                        </div>
+                        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+                            <input type="color" @bind="EditingPerson.ColorHex" style="width: 42px; height: 32px; border: none; background: transparent; cursor: pointer;" />
+                            <div style="display: flex; gap: 6px;">
+                                <button class="btn btn-sm" @onclick="() => ShowPersonForm = false">Cancelar</button>
+                                <button class="btn btn-sm btn-primary" @onclick="SavePersonAsync">Guardar</button>
+                            </div>
+                        </div>
+                    </div>
+                }
+
+                @foreach (var summary in PersonSummaries)
+                {
+                    var personEntity = People.FirstOrDefault(x => x.Name == summary.Name);
+                    var paidPct = summary.Income > 0
+                        ? Math.Min(100m, Math.Round((summary.PaidAssignedExpense / summary.Income) * 100m, 1))
+                        : 0m;
+                    var pendingPct = summary.Income > 0
+                        ? Math.Min(100m - paidPct, Math.Round((summary.PendingAssignedExpense / summary.Income) * 100m, 1))
+                        : 0m;
+
+                    <div class="person-card">
+                        <div class="person-top">
+                            <div class="person-badge">
+                                <span class="dot" style="background: @summary.ColorHex"></span>
+                                <span>@summary.Name</span>
+                                <span class="badge">@summary.IncomePercentage% del ingreso</span>
+                            </div>
+                            @if (personEntity != null)
+                            {
+                                <div style="display: flex; gap: 4px;">
+                                    <button class="btn btn-sm" @onclick="() => EditPerson(personEntity)" title="Editar sueldo de @CurrentMonthLabel">✏️</button>
+                                    @if (People.Count > 1)
+                                    {
+                                        <button class="btn btn-sm btn-danger" @onclick="() => DeletePersonAsync(personEntity.Id)" title="Quitar">✕</button>
+                                    }
+                                </div>
+                            }
+                        </div>
+
+                        <!-- Stacked Progress of individual salary used (Green = Paid, Amber = Pending) -->
+                        <div style="height: 7px; background: #0b1120; border-radius: 99px; overflow: hidden; margin: 6px 0; display: flex;"
+                             title="Verde: ya pagado · Amarillo: falta pagar este mes">
+                            <div style="width: @(paidPct.ToString(CultureInfo.InvariantCulture))%; height: 100%; background: #10b981;"></div>
+                            <div style="width: @(pendingPct.ToString(CultureInfo.InvariantCulture))%; height: 100%; background: #f59e0b;"></div>
+                        </div>
+
+                        <div class="person-metrics">
+                            <div class="metric-item">
+                                <span>Ingreso (@CurrentMonthShort)</span>
+                                <strong>@FormatCurrency(summary.Income)</strong>
+                            </div>
+                            <div class="metric-item">
+                                <span>Descontado</span>
+                                <strong style="color: #fbbf24;">- @FormatCurrency(summary.AssignedExpense)</strong>
+                            </div>
+                            <div class="metric-item">
+                                <span>Le queda libre</span>
+                                <strong style="color: @(summary.RemainingSalary >= 0 ? "#34d399" : "#f87171")">
+                                    @FormatCurrency(summary.RemainingSalary)
+                                </strong>
+                            </div>
+                        </div>
+
+                        @if (summary.AssignedExpense > 0)
+                        {
+                            <div style="margin-top: 7px; padding-top: 6px; border-top: 1px dashed rgba(148,163,184,0.14); display: flex; justify-content: space-between; font-size: 0.74rem;">
+                                <span style="color: #34d399;">✓ Pagó: <b>@FormatCurrency(summary.PaidAssignedExpense)</b></span>
+                                <span style="color: #fbbf24;">⏳ Falta pagar: <b>@FormatCurrency(summary.PendingAssignedExpense)</b></span>
+                            </div>
+                        }
+                    </div>
+                }
+
+                <!-- Comparador Rápido: Qué pasa si todo fuera 50/50 vs Equitativo % Sueldo -->
+                @if (ActivePeople.Count >= 2 && EffectiveTotalForSplit > 0)
+                {
+                    <div style="margin-top: 12px; padding: 12px; border-radius: 10px; background: rgba(99, 102, 241, 0.09); border: 1px solid rgba(99, 102, 241, 0.3); font-size: 0.8rem;">
+                        <div style="font-weight: 700; color: #a5b4fc; margin-bottom: 6px;">
+                            ⚖️ Comparativa rápida sobre @FormatCurrency(EffectiveTotalForSplit):
+                        </div>
+                        <div style="color: var(--text-muted); margin-bottom: 4px;">
+                            • Si dividieran <b>todo en Partes Iguales (1/@ActivePeople.Count)</b>: cada uno pagaría <b>@FormatCurrency(EffectiveTotalForSplit / ActivePeople.Count)</b>.
+                        </div>
+                        <div style="color: var(--text-muted);">
+                            • Si dividieran <b>todo Equitativo por Sueldo (%)</b>:
+                            @foreach (var p in PersonSummaries)
+                            {
+                                <span style="margin-right: 8px;">
+                                    <b>@p.Name</b> (@p.IncomePercentage%): <b>@FormatCurrency(EffectiveTotalForSplit * (p.IncomePercentage / 100m))</b>
+                                </span>
+                            }
+                        </div>
+                    </div>
+                }
+            </div>
+
+            <!-- QUICK SHOOT BOX -->
+            <div class="card">
+                <div class="card-header">
+                    <div class="card-title">📸 Crear Shoot del Mes</div>
+                </div>
+                <p style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 10px;">
+                    Guardá una foto congelada de los gastos y sueldos de <b>@CurrentMonthLabel</b> en el calendario para consultarla en el futuro.
+                </p>
+                <div style="display: flex; gap: 8px;">
+                    <input class="input" @bind="NewShootLabel" placeholder="Ej: Cierre de mes definitivo..." @onkeydown="HandleShootInputKeyDown" />
+                    <button class="btn btn-primary" @onclick="CreateShootAsync">Guardar Shoot</button>
+                </div>
+                @if (!string.IsNullOrEmpty(ShootFeedbackMessage))
+                {
+                    <div style="margin-top: 8px; font-size: 0.8rem; color: #34d399; font-weight: 600;">
+                        ✔ @ShootFeedbackMessage
+                    </div>
+                }
+            </div>
+        </aside>
+
+        <!-- RIGHT COLUMN: ACTIVE TAB CONTENT -->
+        <main>
+            @if (ActiveTab == "gastos")
+            {
+                <!-- NUEVO GASTO FORM (DESPLEGABLE) -->
+                <div class="card collapsible-card @(IsNewExpenseExpanded ? "" : "collapsed")">
+                    <div class="card-header collapsible-header" @onclick="ToggleNewExpensePanelAsync">
+                        <div class="card-title">➕ Nuevo Gasto o Reserva</div>
+                        <div style="display: flex; align-items: center; gap: 8px;" @onclick:stopPropagation="true">
+                            @if (SelectedDayFilter.HasValue)
+                            {
+                                <button class="btn btn-sm btn-amber" @onclick="() => SelectedDayFilter = null">
+                                    Filtrando día @SelectedDayFilter.Value.ToString("dd/MM/yyyy") ✕
+                                </button>
+                            }
+                            <button type="button" class="btn btn-sm @(IsNewExpenseExpanded ? "" : "btn-primary")" @onclick="ToggleNewExpensePanelAsync">
+                                @(IsNewExpenseExpanded ? "Ocultar ▲" : "Desplegar ▼")
+                            </button>
+                        </div>
+                    </div>
+
+                    @if (IsNewExpenseExpanded)
+                    {
+                        <div class="form-row">
+                            <div style="grid-column: span 2;">
+                                <label class="form-label">Concepto (ej: Compras del súper, Alquiler, Luz)</label>
+                                <input id="newExpenseTitleInput" class="input" @bind="NewExpense.Title" @bind:event="oninput"
+                                       @onkeydown="HandleNewExpenseKeyDown"
+                                       placeholder="Escribí el nombre del gasto..." />
+                            </div>
+
+                            <!-- CATEGORÍA: LISTA DESPLEGABLE DE GUARDADAS + NUEVA -->
+                            <div class="combo-wrapper">
+                                <label class="form-label">Categoría</label>
+                                <div class="combo-input-group">
+                                    <input class="input"
+                                           @bind="NewExpense.Category"
+                                           @bind:event="oninput"
+                                           @onfocus="OpenCategoryDropdown"
+                                           @onblur="CloseCategoryDropdownDelayed"
+                                           @onkeydown="HandleCategoryInputKeyDown"
+                                           placeholder="Elegí o escribí una categoría..." />
+                                    <button type="button" class="combo-chevron-btn"
+                                            @onmousedown:preventDefault="true"
+                                            @onclick="ToggleCategoryDropdown"
+                                            title="Ver categorías guardadas">
+                                        ▾
+                                    </button>
+                                </div>
+
+                                @if (ShowCategoryDropdown)
+                                {
+                                    <div class="combo-dropdown">
+                                        @foreach (var cat in FilteredSavedCategories)
+                                        {
+                                            var c = cat;
+                                            <div class="combo-option @(string.Equals(NewExpense.Category, c, StringComparison.OrdinalIgnoreCase) ? "active" : "")"
+                                                 @onmousedown:preventDefault="true"
+                                                 @onmousedown="() => SelectSavedCategory(c)">
+                                                <span>@c</span>
+                                                @if (string.Equals(NewExpense.Category, c, StringComparison.OrdinalIgnoreCase))
+                                                {
+                                                    <span style="color: #a5b4fc; font-size: 0.75rem;">✓</span>
+                                                }
+                                            </div>
+                                        }
+                                        @if (!string.IsNullOrWhiteSpace(NewExpense.Category) &&
+                                             !SavedCategories.Any(x => string.Equals(x, NewExpense.Category.Trim(), StringComparison.OrdinalIgnoreCase)))
+                                        {
+                                            <div class="combo-new-hint"
+                                                 @onmousedown:preventDefault="true"
+                                                 @onmousedown="() => SelectSavedCategory(NewExpense.Category.Trim())">
+                                                ➕ Usar y guardar nueva categoría: <b>"@NewExpense.Category.Trim()"</b>
+                                            </div>
+                                        }
+                                        @if (FilteredSavedCategories.Count == 0 && string.IsNullOrWhiteSpace(NewExpense.Category))
+                                        {
+                                            <div style="padding: 8px 10px; font-size: 0.8rem; color: var(--text-muted);">
+                                                Escribí una categoría para guardarla
+                                            </div>
+                                        }
+                                    </div>
+                                }
+                            </div>
+
+                            <!-- FECHA CON MINI CALENDARIO -->
+                            <div class="mini-cal-wrapper">
+                                <label class="form-label">Fecha</label>
+                                <button type="button"
+                                        class="mini-cal-trigger @(ShowExpenseDatePicker ? "open" : "")"
+                                        @onclick="ToggleExpenseDatePicker">
+                                    <span>📅 @NewExpense.Date.ToString("dd/MM/yyyy")</span>
+                                    <span style="color: var(--text-muted); font-size: 0.8rem;">▾</span>
+                                </button>
+
+                                @if (ShowExpenseDatePicker)
+                                {
+                                    <div class="mini-cal-popover" @onclick:stopPropagation="true">
+                                        <div class="mini-cal-header">
+                                            <button type="button" class="btn btn-sm" @onclick="PrevExpensePickerMonth">◀</button>
+                                            <span class="mini-cal-month">
+                                                @(new DateTime(ExpensePickerYear, ExpensePickerMonth, 1).ToString("MMMM yyyy", new CultureInfo("es-AR")))
+                                            </span>
+                                            <button type="button" class="btn btn-sm" @onclick="NextExpensePickerMonth">▶</button>
+                                        </div>
+
+                                        <div class="mini-cal-grid">
+                                            @foreach (var wk in new[] { "Lu", "Ma", "Mi", "Ju", "Vi", "Sa", "Do" })
+                                            {
+                                                <div class="mini-cal-wk">@wk</div>
+                                            }
+                                            @for (int i = 0; i < GetLeadingEmptyDays(ExpensePickerYear, ExpensePickerMonth); i++)
+                                            {
+                                                <div></div>
+                                            }
+                                            @for (int d = 1; d <= DateTime.DaysInMonth(ExpensePickerYear, ExpensePickerMonth); d++)
+                                            {
+                                                var pickDate = new DateTime(ExpensePickerYear, ExpensePickerMonth, d);
+                                                var isSel = pickDate.Date == NewExpense.Date.Date;
+                                                var isT = pickDate.Date == DateTime.Today;
+                                                <button type="button"
+                                                        class="mini-cal-day @(isSel ? "selected" : "") @(isT ? "today" : "")"
+                                                        @onclick="() => SelectExpenseDate(pickDate)">
+                                                    @d
+                                                </button>
+                                            }
+                                        </div>
+
+                                        <div class="mini-cal-footer">
+                                            <button type="button" class="btn btn-sm" @onclick="() => SelectExpenseDate(DateTime.Today)">Hoy</button>
+                                            <button type="button" class="btn btn-sm" @onclick="() => ShowExpenseDatePicker = false">Cerrar</button>
+                                        </div>
+                                    </div>
+                                }
+                            </div>
+                        </div>
+
+                        <div class="form-row">
+                            <div>
+                                <label class="form-label">Monto Base ($ o 0 si cargás sub-gastos adentro)</label>
+                                <input class="input" type="number" step="100" @bind="NewExpense.BaseAmount" @onkeydown="HandleNewExpenseKeyDown" />
+                            </div>
+                            <div>
+                                <label class="form-label">Cómo se divide el gasto</label>
+                                <select class="select" @bind="NewExpense.SplitMode">
+                                    <option value="@SplitMode.ProportionalToIncome">Equitativo (% según Sueldo)</option>
+                                    <option value="@SplitMode.EqualParts">Partes Iguales (50/50)</option>
+                                    <option value="@SplitMode.Individual">Individual (1 sola persona)</option>
+                                </select>
+                            </div>
+                            @if (NewExpense.SplitMode == SplitMode.Individual)
+                            {
+                                <div>
+                                    <label class="form-label">¿Quién lo paga?</label>
+                                    <select class="select" @bind="NewExpense.OwnerPersonId">
+                                        @foreach (var p in ActivePeople)
+                                        {
+                                            <option value="@p.Id">@p.Name</option>
+                                        }
+                                    </select>
+                                </div>
+                            }
+                            <div>
+                                <label class="form-label">Tipo</label>
+                                <select class="select" @bind="NewExpense.Status">
+                                    <option value="@ExpenseStatus.Paid">📋 Gasto de este mes</option>
+                                    <option value="@ExpenseStatus.ReservedFuture">📌 Reservar Gasto Futuro</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label class="form-label">¿Ya está pagado?</label>
+                                <button type="button"
+                                        class="btn @(NewExpense.IsPaid ? "btn-green" : "btn-amber")"
+                                        style="width: 100%; justify-content: center;"
+                                        @onclick="() => NewExpense.IsPaid = !NewExpense.IsPaid">
+                                    @(NewExpense.IsPaid ? "☑ Ya pagado" : "☐ A pagar este mes")
+                                </button>
+                            </div>
+                            <div>
+                                <label class="form-label">Frecuencia</label>
+                                <button type="button"
+                                        class="btn @(NewExpense.IsRecurringMonthly ? "btn-primary" : "")"
+                                        style="width: 100%; justify-content: center;"
+                                        @onclick="() => NewExpense.IsRecurringMonthly = !NewExpense.IsRecurringMonthly">
+                                    @(NewExpense.IsRecurringMonthly ? "🔁 Mensual Fijo (se repite)" : "1️⃣ Solo este mes")
+                                </button>
+                            </div>
+                        </div>
+
+                        <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 6px; gap: 10px; flex-wrap: wrap;">
+                            <span style="font-size: 0.78rem; color: var(--text-muted);">
+                                💡 Al guardar se descuenta automáticamente de los ingresos de <b>@CurrentMonthLabel</b>.
+                            </span>
+                            <div style="display: flex; gap: 8px;">
+                                <button class="btn btn-primary" @onclick="CreateExpenseAndStayAsync">
+                                    Guardar Gasto
+                                </button>
+                                <button class="btn btn-green" @onclick="CreateExpenseAndOpenSubItemsAsync">
+                                    Guardar y Cargar Sub-gastos Adentro ↵
+                                </button>
+                            </div>
+                        </div>
+                    }
+                </div>
+
+                <!-- LISTA DE GASTOS DEL MES -->
+                <div class="card">
+                    <div class="card-header" style="flex-wrap: wrap;">
+                        <div class="card-title" style="flex-wrap: wrap;">
+                            📂 Gastos de @CurrentMonthLabel
+                            <span class="badge">@DisplayedExpenses.Count registros</span>
+                            @if (MonthExpenses.Any(e => e.IsRecurringMonthly))
+                            {
+                                <span class="badge" style="background: rgba(56,189,248,0.2); color: #7dd3fc;">
+                                    🔁 Fijos mensuales: @FormatCurrency(MonthExpenses.Where(e => e.IsRecurringMonthly).Sum(e => e.TotalAmount))
+                                </span>
+                            }
+                        </div>
+                        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                            <div class="filter-pill-group">
+                                <button type="button" class="filter-pill @(PaymentFilter == "all" ? "active" : "")" @onclick='() => PaymentFilter = "all"'>
+                                    Todos (@MonthExpenses.Count)
+                                </button>
+                                <button type="button" class="filter-pill @(PaymentFilter == "pending" ? "active" : "")" @onclick='() => PaymentFilter = "pending"'>
+                                    ⏳ A pagar (@MonthExpenses.Count(e => !e.IsPaid && e.Status == ExpenseStatus.Paid))
+                                </button>
+                                <button type="button" class="filter-pill @(PaymentFilter == "paid" ? "active" : "")" @onclick='() => PaymentFilter = "paid"'>
+                                    ✓ Pagos (@MonthExpenses.Count(e => e.IsPaid))
+                                </button>
+                            </div>
+                            <input class="input" style="width: 195px; padding: 5px 10px;"
+                                   @bind="SearchQuery" @bind:event="oninput"
+                                   placeholder="🔍 Buscar gasto o ítem..." />
+                        </div>
+                    </div>
+
+                    @if (DisplayedExpenses.Count == 0)
+                    {
+                        <div style="padding: 28px; text-align: center; color: var(--text-muted);">
+                            No hay gastos registrados para este filtro. ¡Agregá uno arriba!
+                        </div>
+                    }
+                    else
+                    {
+                        <div class="expense-list">
+                            @for (int idx = 0; idx < DisplayedExpenses.Count; idx++)
+                            {
+                                var exp = DisplayedExpenses[idx];
+                                var currentIndex = idx;
+                                var isSelected = SelectedExpenseIndex == currentIndex;
+                                var perPerson = Service.CalculateSingleExpenseSplit(exp, ActivePeople);
+                                var rowClass = exp.Status == ExpenseStatus.ReservedFuture
+                                    ? "reserved-row"
+                                    : (exp.IsPaid ? "paid-row" : "pending-row");
+
+                                <div id="expense-row-@currentIndex"
+                                     class="expense-row @rowClass @(isSelected ? "selected" : "")"
+                                     tabindex="0"
+                                     @onclick="() => OpenExpenseDetail(exp, currentIndex)"
+                                     @onfocus="() => SelectedExpenseIndex = currentIndex"
+                                     @onkeydown="(e) => HandleExpenseRowKeyDown(e, exp, currentIndex)"
+                                     @onkeydown:preventDefault="ShouldPreventDefaultRowKey(LastKeyPressed)">
+
+                                    <!-- TILDE PAGO / A PAGAR -->
+                                    <div @onclick:stopPropagation="true">
+                                        <button type="button"
+                                                class="pay-check-btn @(exp.IsPaid ? "is-paid" : "")"
+                                                @onclick="() => ToggleExpensePaidFromListAsync(exp.Id)"
+                                                title="@(exp.IsPaid ? "Pagado (Click o Espacio para marcar como pendiente a pagar)" : "Pendiente a pagar este mes (Click o Espacio para tildar como pagado)")">
+                                            ✓
+                                        </button>
+                                    </div>
+
+                                    <div class="expense-main">
+                                        <div class="expense-title-line">
+                                            <span class="expense-title">@exp.Title</span>
+                                            @if (exp.IsPaid)
+                                            {
+                                                <span class="badge badge-paid">✓ Pago</span>
+                                            }
+                                            else if (exp.Status == ExpenseStatus.ReservedFuture)
+                                            {
+                                                <span class="badge badge-reserved">📌 Reserva Futura</span>
+                                            }
+                                            else
+                                            {
+                                                <span class="badge badge-pending">⏳ A pagar</span>
+                                            }
+                                            <span class="badge">@exp.Category</span>
+                                            @if (exp.IsRecurringMonthly)
+                                            {
+                                                <span class="badge" style="background: rgba(56,189,248,0.22); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.45);">
+                                                    🔁 Mensual Fijo
+                                                </span>
+                                            }
+                                            <span class="badge badge-items">
+                                                @(exp.Items.Count > 0 ? $"🔎 {exp.Items.Count} sub-gastos" : "➕ Sub-gastos")
+                                            </span>
+                                            <span class="badge badge-split">
+                                                @GastubisService.GetSplitModeLabel(exp.SplitMode, ActivePeople, exp.OwnerPersonId)
+                                            </span>
+                                        </div>
+
+                                        <div class="expense-meta">
+                                            <span>📅 @exp.Date.ToString("dd/MM/yyyy")</span>
+                                            @foreach (var kv in perPerson)
+                                            {
+                                                <span>
+                                                    • <span class="dot" style="width: 8px; height: 8px; background: @kv.ColorHex; margin-right: 3px;"></span>
+                                                    <b>@kv.Name (@kv.Percentage%):</b> @FormatCurrency(kv.Amount)
+                                                </span>
+                                            }
+                                            @if (exp.Items.Count > 0)
+                                            {
+                                                <span style="color: #a5b4fc;">
+                                                    Incluye: @string.Join(", ", exp.Items.Take(4).Select(i => i.Name))@(exp.Items.Count > 4 ? "..." : "")
+                                                </span>
+                                            }
+                                        </div>
+                                    </div>
+
+                                    <div class="expense-right" @onclick:stopPropagation="true">
+                                        <div>
+                                            <div class="expense-amount">@FormatCurrency(exp.TotalAmount)</div>
+                                            <div style="font-size: 0.72rem; color: @(exp.IsPaid ? "#34d399" : "#fbbf24"); font-weight: 600;">
+                                                @(exp.IsPaid ? "✓ Pagado" : (exp.Status == ExpenseStatus.ReservedFuture ? "📌 Reservado" : "⏳ Falta pagar"))
+                                            </div>
+                                        </div>
+                                        <button class="btn btn-sm @(exp.IsRecurringMonthly ? "btn-primary" : "")"
+                                                @onclick="() => ToggleExpenseRecurringFromListAsync(exp.Id)"
+                                                title="@(exp.IsRecurringMonthly ? "Es gasto mensual fijo (Click para que no se repita)" : "Marcar como gasto mensual fijo (repetir mes a mes)")">
+                                            🔁
+                                        </button>
+                                        <button class="btn btn-sm btn-primary" @onclick="() => OpenExpenseDetail(exp, currentIndex)" title="Abrir desglose de sub-gastos">
+                                            Entrar ↵
+                                        </button>
+                                        <button class="btn btn-sm btn-danger" @onclick="() => DeleteExpenseAsync(exp.Id)" title="Eliminar gasto">
+                                            🗑
+                                        </button>
+                                    </div>
+                                </div>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+            else if (ActiveTab == "calendario")
+            {
+                <!-- HISTORIAL DE SHOOTS MENSUALES GUARDADOS (PRIMER PLANO) -->
+                <div class="card">
+                    <div class="card-header">
+                        <div class="card-title">📸 Historial de Shoots Mensuales Guardados</div>
+                        <button class="btn btn-sm btn-primary" @onclick="CreateShootAsync">
+                            + Capturar Shoot de @CurrentMonthShort ahora
+                        </button>
+                    </div>
+
+                    @if (Shoots.Count == 0)
+                    {
+                        <div style="padding: 20px; text-align: center; color: var(--text-muted);">
+                            Todavía no guardaste Shoots mensuales. Usá el botón de arriba para congelar tu primer resumen mensual.
+                        </div>
+                    }
+                    else
+                    {
+                        <div class="expense-list">
+                            @foreach (var shoot in Shoots)
+                            {
+                                var isOpen = SelectedShoot?.Id == shoot.Id;
+                                <div class="expense-row"
+                                     tabindex="0"
+                                     @onclick="() => ToggleInspectShoot(shoot)"
+                                     @onkeydown="(e) => HandleShootRowKeyDown(e, shoot)">
+                                    <div class="expense-main">
+                                        <div class="expense-title-line">
+                                            <span class="expense-title">📸 @shoot.Label</span>
+                                            <span class="badge">@(new DateTime(shoot.Year, shoot.Month, 1).ToString("MMMM yyyy"))</span>
+                                            <span class="badge badge-items">Click o Enter para ver foto completa</span>
+                                        </div>
+                                        <div class="expense-meta">
+                                            <span>Guardado el @shoot.CreatedAt.ToString("dd/MM/yyyy HH:mm")</span>
+                                            <span>• Ingresos: <b>@FormatCurrency(shoot.TotalIncome)</b></span>
+                                            <span>• Pagado: <b style="color:#34d399;">@FormatCurrency(shoot.TotalPaid)</b></span>
+                                            @if (shoot.TotalReserved > 0)
+                                            {
+                                                <span>• Reservado: <b style="color:#fbbf24;">@FormatCurrency(shoot.TotalReserved)</b></span>
+                                            }
+                                        </div>
+                                    </div>
+                                    <div class="expense-right" @onclick:stopPropagation="true">
+                                        <button class="btn btn-sm" @onclick="() => GoToMonth(shoot.Year, shoot.Month)">
+                                            Ir al Mes
+                                        </button>
+                                        <button class="btn btn-sm btn-danger" @onclick="() => DeleteShootAsync(shoot.Id)">
+                                            🗑
+                                        </button>
+                                    </div>
+                                </div>
+
+                                @if (isOpen && SelectedShootData != null)
+                                {
+                                    <div style="background: rgba(15,23,42,0.9); border: 1px solid var(--accent-primary); border-radius: 12px; padding: 16px; margin-bottom: 10px;">
+                                        <h4 style="margin-bottom: 10px; color: #a5b4fc;">
+                                            Detalle Congelado del Shoot: @shoot.Label
+                                        </h4>
+                                        <div class="form-row">
+                                            @foreach (var part in SelectedShootData.Participants)
+                                            {
+                                                <div class="person-card" style="margin-bottom: 0;">
+                                                    <div class="person-badge">
+                                                        <span class="dot" style="background: @part.ColorHex"></span>
+                                                        @part.Name (@part.IncomePercentage%)
+                                                    </div>
+                                                    <div style="font-size: 0.82rem; margin-top: 6px; color: var(--text-muted);">
+                                                        Sueldo: <b>@FormatCurrency(part.Income)</b> |
+                                                        Pagó: <b style="color:#fbbf24;">@FormatCurrency(part.AssignedExpense)</b> |
+                                                        Libre: <b style="color:#34d399;">@FormatCurrency(part.RemainingSalary)</b>
+                                                    </div>
+                                                </div>
+                                            }
+                                        </div>
+                                        <table class="subitem-table">
+                                            <thead>
+                                                <tr>
+                                                    <th>Fecha</th>
+                                                    <th>Gasto</th>
+                                                    <th>Categoría</th>
+                                                    <th>División</th>
+                                                    <th>Monto</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                @foreach (var rec in SelectedShootData.Expenses)
+                                                {
+                                                    <tr>
+                                                        <td>@rec.Date.ToString("dd/MM/yyyy")</td>
+                                                        <td>
+                                                            <b>@rec.Title</b>
+                                                            @if (rec.SubItemsCount > 0)
+                                                            {
+                                                                <span class="badge" style="margin-left: 6px;">@rec.SubItemsCount ítems</span>
+                                                            }
+                                                        </td>
+                                                        <td>@rec.Category</td>
+                                                        <td>@rec.SplitDescription</td>
+                                                        <td><b>@FormatCurrency(rec.Amount)</b></td>
+                                                    </tr>
+                                                }
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                }
+                            }
+                        </div>
+                    }
+                </div>
+
+                <!-- CALENDARIO INTERACTIVO DEL MES (DESPLEGABLE) -->
+                <div class="card collapsible-card @(IsCalendarExpanded ? "" : "collapsed")">
+                    <div class="card-header collapsible-header" @onclick="() => IsCalendarExpanded = !IsCalendarExpanded">
+                        <div class="card-title">📅 Calendario de Gastos y Reservas — @CurrentMonthLabel</div>
+                        <span class="chevron-pill">
+                            @(IsCalendarExpanded ? "Ocultar calendario ▲" : "Ver calendario ▼")
+                        </span>
+                    </div>
+
+                    @if (IsCalendarExpanded)
+                    {
+                        <p style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 8px;">
+                            Hacé Click o apretá <kbd>Enter</kbd> en un día para ver o cargar gastos en esa fecha.
+                        </p>
+                        <div class="calendar-grid">
+                            @foreach (var dayName in new[] { "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom" })
+                            {
+                                <div class="cal-weekday">@dayName</div>
+                            }
+
+                            @for (int i = 0; i < LeadingEmptyDays; i++)
+                            {
+                                <div class="cal-day empty"></div>
+                            }
+
+                            @for (int day = 1; day <= DaysInCurrentMonth; day++)
+                            {
+                                var date = new DateTime(CurrentYear, CurrentMonth, day);
+                                var dayExpenses = MonthExpenses.Where(e => e.Date.Date == date.Date).ToList();
+                                var paidDay = dayExpenses.Where(e => e.IsPaid).Sum(e => e.TotalAmount);
+                                var pendingDay = dayExpenses.Where(e => !e.IsPaid && e.Status == ExpenseStatus.Paid).Sum(e => e.TotalAmount);
+                                var resDay = dayExpenses.Where(e => e.Status == ExpenseStatus.ReservedFuture).Sum(e => e.TotalAmount);
+                                var isToday = date.Date == DateTime.Today;
+
+                                <div class="cal-day @(isToday ? "today" : "")"
+                                     tabindex="0"
+                                     @onclick="() => SelectCalendarDay(date)"
+                                     @onkeydown="(e) => HandleCalendarDayKeyDown(e, date)">
+                                    <div style="display: flex; justify-content: space-between; align-items: center;">
+                                        <span class="cal-day-num">@day</span>
+                                        @if (dayExpenses.Count > 0)
+                                        {
+                                            <span class="badge" style="font-size: 0.65rem;">@dayExpenses.Count</span>
+                                        }
+                                    </div>
+
+                                    <div>
+                                        @if (paidDay > 0)
+                                        {
+                                            <div class="cal-pill" style="background: rgba(16,185,129,0.2); color: #34d399;">
+                                                ✓ @FormatCurrency(paidDay)
+                                            </div>
+                                        }
+                                        @if (pendingDay > 0)
+                                        {
+                                            <div class="cal-pill" style="background: rgba(245,158,11,0.22); color: #fbbf24;">
+                                                ⏳ @FormatCurrency(pendingDay)
+                                            </div>
+                                        }
+                                        @if (resDay > 0)
+                                        {
+                                            <div class="cal-pill" style="background: rgba(168,85,247,0.22); color: #d8b4fe;">
+                                                📌 @FormatCurrency(resDay)
+                                            </div>
+                                        }
+                                        @foreach (var dExp in dayExpenses.Take(2))
+                                        {
+                                            <div class="cal-pill" style="background: rgba(255,255,255,0.06); color: #cbd5e1;">
+                                                @dExp.Title
+                                            </div>
+                                        }
+                                    </div>
+                                </div>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+            else if (ActiveTab == "reservas")
+            {
+                <!-- VISTA DEDICADA DE GASTOS RESERVADOS A FUTURO -->
+                <div class="card">
+                    <div class="card-header">
+                        <div class="card-title">⏳ Gastos Futuros Reservados (Todos los meses)</div>
+                        <button class="btn btn-sm btn-amber" @onclick="PrepareNewFutureReservation">
+                            + Nueva Reserva Futura
+                        </button>
+                    </div>
+                    <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 14px;">
+                        Acá tenés todos los gastos que reservaste a futuro para anticiparte. Podés entrar con <b>Click</b> o <kbd>Enter</kbd> para desglosar sus sub-gastos o pasarlos a <b>Pagado</b> cuando se concreten.
+                    </p>
+
+                    @if (AllReservedExpenses.Count == 0)
+                    {
+                        <div style="padding: 24px; text-align: center; color: var(--text-muted);">
+                            No hay gastos futuros reservados en este momento.
+                        </div>
+                    }
+                    else
+                    {
+                        <div class="expense-list">
+                            @for (int i = 0; i < AllReservedExpenses.Count; i++)
+                            {
+                                var resExp = AllReservedExpenses[i];
+                                var idx = i;
+                                var split = Service.CalculateSingleExpenseSplit(resExp, ActivePeople);
+
+                                <div class="expense-row reserved-row"
+                                     tabindex="0"
+                                     @onclick="() => OpenExpenseDetail(resExp, idx)"
+                                     @onkeydown="(e) => HandleReservedRowKeyDown(e, resExp, idx)">
+                                    <div class="expense-main">
+                                        <div class="expense-title-line">
+                                            <span class="expense-title">@resExp.Title</span>
+                                            <span class="badge">@resExp.Category</span>
+                                            <span class="badge badge-reserved">📅 Para el @resExp.Date.ToString("dd/MM/yyyy")</span>
+                                            <span class="badge badge-items">@resExp.Items.Count sub-gastos adentro</span>
+                                        </div>
+                                        <div class="expense-meta">
+                                            @foreach (var kv in split)
+                                            {
+                                                <span>
+                                                    • <span class="dot" style="width: 8px; height: 8px; background: @kv.ColorHex; margin-right: 3px;"></span>
+                                                    Reserva de <b>@kv.Name (@kv.Percentage%)</b>: @FormatCurrency(kv.Amount)
+                                                </span>
+                                            }
+                                        </div>
+                                    </div>
+                                    <div class="expense-right" @onclick:stopPropagation="true">
+                                        <div class="expense-amount" style="color: #fbbf24;">@FormatCurrency(resExp.TotalAmount)</div>
+                                        <button class="btn btn-sm btn-green" @onclick="() => ConvertReservationToPaidAsync(resExp.Id)">
+                                            ✔ Marcar Pagado
+                                        </button>
+                                        <button class="btn btn-sm btn-primary" @onclick="() => OpenExpenseDetail(resExp, idx)">
+                                            Ver Adentro ↵
+                                        </button>
+                                    </div>
+                                </div>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+            else if (ActiveTab == "ahorros")
+            {
+                <!-- RESUMEN GLOBAL E INDIVIDUAL DE AHORROS -->
+                <div class="card">
+                    <div class="card-header">
+                        <div class="card-title">🐷 Resumen de Ahorros Totales e Individuales</div>
+                        <div style="display: flex; align-items: center; gap: 8px; font-size: 0.8rem;">
+                            <span style="color: var(--text-muted);">Cotización USD ref ($):</span>
+                            <input class="input" style="width: 105px; padding: 4px 8px;" type="number" step="10" @bind="UsdExchangeRate" />
+                        </div>
+                    </div>
+
+                    <!-- KPIs de Ahorro Total vs Metas -->
+                    <div class="kpi-strip" style="margin-bottom: 14px;">
+                        <div class="kpi-box" style="background: rgba(15,23,42,0.7);">
+                            <div class="kpi-label">Total Ahorrado en Pesos (ARS)</div>
+                            <div class="kpi-value" style="color: #34d399;">@FormatGoalCurrency(TotalSavedArs, "ARS")</div>
+                            <div class="kpi-sub">
+                                Meta total ARS: <b>@FormatGoalCurrency(TotalTargetArs, "ARS")</b>
+                                (@(TotalTargetArs > 0 ? $"{Math.Min(100m, Math.Round((TotalSavedArs / TotalTargetArs) * 100m, 1))}%" : "100%"))
+                            </div>
+                        </div>
+
+                        <div class="kpi-box" style="background: rgba(15,23,42,0.7);">
+                            <div class="kpi-label">Total Ahorrado en Dólares (USD)</div>
+                            <div class="kpi-value" style="color: #38bdf8;">@FormatGoalCurrency(TotalSavedUsd, "USD")</div>
+                            <div class="kpi-sub">
+                                Meta total USD: <b>@FormatGoalCurrency(TotalTargetUsd, "USD")</b>
+                                (@(TotalTargetUsd > 0 ? $"{Math.Min(100m, Math.Round((TotalSavedUsd / TotalTargetUsd) * 100m, 1))}%" : "100%"))
+                            </div>
+                        </div>
+
+                        <div class="kpi-box" style="background: rgba(15,23,42,0.7);">
+                            <div class="kpi-label">Patrimonio Total Consolidado</div>
+                            <div class="kpi-value" style="color: #fbbf24;">@FormatCurrency(ConsolidatedSavingsArs)</div>
+                            <div class="kpi-sub">
+                                Equivale a <b>@FormatGoalCurrency(ConsolidatedSavingsUsd, "USD")</b> (a $@UsdExchangeRate)
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Ahorro Individual Acumulado por cada Persona + Regla del 10%/20% -->
+                    <div style="font-weight: 700; font-size: 0.86rem; margin-bottom: 8px; color: #a5b4fc;">
+                        👤 Ahorros Acumulados por Persona (Propios + Aportes en Fondos Compartidos)
+                    </div>
+                    <div class="form-row">
+                        @foreach (var ps in PersonSavingsSummaries)
+                        {
+                            var consolidatedPersonArs = ps.TotalSavedArs + (ps.TotalSavedUsd * UsdExchangeRate);
+                            var suggested10Pct = ps.Income * 0.10m;
+                            var suggested20Pct = ps.Income * 0.20m;
+
+                            <div class="person-card" style="margin-bottom: 0;">
+                                <div class="person-top">
+                                    <div class="person-badge">
+                                        <span class="dot" style="background: @ps.ColorHex"></span>
+                                        <span>@ps.Name</span>
+                                    </div>
+                                    <span class="badge" style="background: rgba(56, 189, 248, 0.2); color: #7dd3fc;">
+                                        Total: @FormatCurrency(consolidatedPersonArs)
+                                    </span>
+                                </div>
+                                <div class="person-metrics">
+                                    <div class="metric-item">
+                                        <span>Ahorrado en ARS</span>
+                                        <strong style="color: #34d399;">@FormatGoalCurrency(ps.TotalSavedArs, "ARS")</strong>
+                                        <span style="font-size: 0.68rem;">Meta: @FormatGoalCurrency(ps.TotalTargetShareArs, "ARS")</span>
+                                    </div>
+                                    <div class="metric-item">
+                                        <span>Ahorrado en USD</span>
+                                        <strong style="color: #38bdf8;">@FormatGoalCurrency(ps.TotalSavedUsd, "USD")</strong>
+                                        <span style="font-size: 0.68rem;">Meta: @FormatGoalCurrency(ps.TotalTargetShareUsd, "USD")</span>
+                                    </div>
+                                    <div class="metric-item">
+                                        <span>Ahorro Mensual Sugerido</span>
+                                        <strong style="color: #fbbf24;">10%: @FormatCurrency(suggested10Pct)</strong>
+                                        <span style="font-size: 0.68rem;">Ideal 20%: @FormatCurrency(suggested20Pct)</span>
+                                    </div>
+                                </div>
+                            </div>
+                        }
+                    </div>
+                </div>
+
+                <!-- CREAR NUEVO OBJETIVO DE AHORRO (DESPLEGABLE) -->
+                <div class="card collapsible-card @(IsNewGoalExpanded ? "" : "collapsed")">
+                    <div class="card-header collapsible-header" @onclick="ToggleNewGoalPanelAsync">
+                        <div class="card-title">➕ Crear Nuevo Objetivo de Ahorro / Fondo</div>
+                        <button type="button" class="btn btn-sm @(IsNewGoalExpanded ? "" : "btn-primary")"
+                                @onclick:stopPropagation="true"
+                                @onclick="ToggleNewGoalPanelAsync">
+                            @(IsNewGoalExpanded ? "Ocultar ▲" : "Desplegar ▼")
+                        </button>
+                    </div>
+
+                    @if (IsNewGoalExpanded)
+                    {
+                        <div class="form-row">
+                            <div style="grid-column: span 2;">
+                                <label class="form-label">Nombre del Objetivo (ej: Fondo de Emergencia, Viaje, Auto)</label>
+                                <input id="newGoalTitleInput" class="input"
+                                       @bind="NewGoal.Title" @bind:event="oninput"
+                                       @onkeydown="HandleNewGoalKeyDown"
+                                       placeholder="Escribí el objetivo de ahorro y apretá Enter..." />
+                            </div>
+                            <div>
+                                <label class="form-label">Categoría</label>
+                                <select class="select" @bind="NewGoal.Category">
+                                    <option value="🛟 Emergencia">🛟 Emergencia</option>
+                                    <option value="✈️ Viajes">✈️ Viajes</option>
+                                    <option value="🏠 Hogar / Proyecto">🏠 Hogar / Proyecto</option>
+                                    <option value="🚗 Vehículo">🚗 Vehículo</option>
+                                    <option value="💻 Personal">💻 Personal</option>
+                                    <option value="📈 Inversión">📈 Inversión</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label class="form-label">Moneda</label>
+                                <select class="select" @bind="NewGoal.Currency">
+                                    <option value="ARS">ARS ($ Pesos)</option>
+                                    <option value="USD">USD (US$ Dólares)</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <div class="form-row">
+                            <div>
+                                <label class="form-label">Monto Objetivo / Meta (opcional, 0 = sin meta)</label>
+                                <input class="input" type="number" step="1000" @bind="NewGoal.TargetAmount" @onkeydown="HandleNewGoalKeyDown" />
+                            </div>
+                            <div>
+                                <label class="form-label">Aporte Inicial (@NewGoal.Currency)</label>
+                                <input class="input" type="number" step="1000" @bind="NewGoalInitialDeposit" @onkeydown="HandleNewGoalKeyDown" />
+                            </div>
+                            <div>
+                                <label class="form-label">¿De quién es o cómo se divide la meta?</label>
+                                <select class="select" @bind="NewGoal.SplitMode">
+                                    <option value="@SplitMode.ProportionalToIncome">Compartido Equitativo (% Sueldo)</option>
+                                    <option value="@SplitMode.EqualParts">Compartido Partes Iguales (50/50)</option>
+                                    <option value="@SplitMode.Individual">Ahorro Individual (1 sola persona)</option>
+                                </select>
+                            </div>
+                            @if (NewGoal.SplitMode == SplitMode.Individual)
+                            {
+                                <div>
+                                    <label class="form-label">Titular del Ahorro</label>
+                                    <select class="select" @bind="NewGoal.OwnerPersonId">
+                                        @foreach (var p in ActivePeople)
+                                        {
+                                            <option value="@p.Id">@p.Name</option>
+                                        }
+                                    </select>
+                                </div>
+                            }
+                        </div>
+
+                        <div class="form-row">
+                            <div>
+                                <label class="form-label">Dónde está guardado / Instrumento</label>
+                                <input class="input" @bind="NewGoal.LocationOrInstrument" placeholder="Billetera, FCI, Dólar MEP, Plazo Fijo..." />
+                            </div>
+                            <div>
+                                <label class="form-label">Rendimiento Anual (TNA % opcional)</label>
+                                <input class="input" type="number" step="1" @bind="NewGoal.AnnualYieldPercent" />
+                            </div>
+                            <div class="mini-cal-wrapper">
+                                <label class="form-label">Fecha Meta (para cuota mensual)</label>
+                                <button type="button"
+                                        class="mini-cal-trigger @(ShowGoalDatePicker ? "open" : "")"
+                                        @onclick="ToggleGoalDatePicker">
+                                    <span>📅 @(NewGoal.TargetDate.HasValue ? NewGoal.TargetDate.Value.ToString("dd/MM/yyyy") : "Sin fecha meta")</span>
+                                    <span style="color: var(--text-muted); font-size: 0.8rem;">▾</span>
+                                </button>
+
+                                @if (ShowGoalDatePicker)
+                                {
+                                    <div class="mini-cal-popover" @onclick:stopPropagation="true">
+                                        <div class="mini-cal-header">
+                                            <button type="button" class="btn btn-sm" @onclick="PrevGoalPickerMonth">◀</button>
+                                            <span class="mini-cal-month">
+                                                @(new DateTime(GoalPickerYear, GoalPickerMonth, 1).ToString("MMMM yyyy", new CultureInfo("es-AR")))
+                                            </span>
+                                            <button type="button" class="btn btn-sm" @onclick="NextGoalPickerMonth">▶</button>
+                                        </div>
+
+                                        <div class="mini-cal-grid">
+                                            @foreach (var wk in new[] { "Lu", "Ma", "Mi", "Ju", "Vi", "Sa", "Do" })
+                                            {
+                                                <div class="mini-cal-wk">@wk</div>
+                                            }
+                                            @for (int i = 0; i < GetLeadingEmptyDays(GoalPickerYear, GoalPickerMonth); i++)
+                                            {
+                                                <div></div>
+                                            }
+                                            @for (int d = 1; d <= DateTime.DaysInMonth(GoalPickerYear, GoalPickerMonth); d++)
+                                            {
+                                                var pickDate = new DateTime(GoalPickerYear, GoalPickerMonth, d);
+                                                var isSel = NewGoal.TargetDate.HasValue && pickDate.Date == NewGoal.TargetDate.Value.Date;
+                                                var isT = pickDate.Date == DateTime.Today;
+                                                <button type="button"
+                                                        class="mini-cal-day @(isSel ? "selected" : "") @(isT ? "today" : "")"
+                                                        @onclick="() => SelectGoalDate(pickDate)">
+                                                    @d
+                                                </button>
+                                            }
+                                        </div>
+
+                                        <div class="mini-cal-footer">
+                                            <button type="button" class="btn btn-sm" @onclick="() => SelectGoalDate(null)">Sin fecha</button>
+                                            <button type="button" class="btn btn-sm" @onclick="() => ShowGoalDatePicker = false">Cerrar</button>
+                                        </div>
+                                    </div>
+                                }
+                            </div>
+                            <div style="display: flex; align-items: end;">
+                                <button class="btn btn-primary" style="width: 100%; justify-content: center;" @onclick="CreateSavingsGoalAsync">
+                                    Crear Objetivo de Ahorro ↵
+                                </button>
+                            </div>
+                        </div>
+                    }
+                </div>
+
+                <!-- LISTA DE OBJETIVOS DE AHORRO -->
+                <div class="card">
+                    <div class="card-header">
+                        <div class="card-title">
+                            🎯 Mis Objetivos y Reservas de Ahorro
+                            <span class="badge">@SavingsGoals.Count metas</span>
+                        </div>
+                        <span style="font-size: 0.78rem; color: var(--text-muted);">
+                            Hacé <b>Click</b> o apretá <kbd>Enter</kbd> en un ahorro para depositar, retirar o ver el historial de aportes de cada uno
+                        </span>
+                    </div>
+
+                    @if (SavingsGoals.Count == 0)
+                    {
+                        <div style="padding: 24px; text-align: center; color: var(--text-muted);">
+                            Todavía no creaste objetivos de ahorro. ¡Creá el primero arriba!
+                        </div>
+                    }
+                    else
+                    {
+                        <div class="expense-list">
+                            @for (int i = 0; i < SavingsGoals.Count; i++)
+                            {
+                                var goal = SavingsGoals[i];
+                                var idx = i;
+                                var targetSplits = Service.CalculateAmountSplit(goal.TargetAmount, goal.SplitMode, goal.OwnerPersonId, ActivePeople);
+                                var monthlySuggestedSplits = Service.CalculateAmountSplit(goal.SuggestedMonthlySaving, goal.SplitMode, goal.OwnerPersonId, ActivePeople);
+                                var monthlyYieldEst = goal.AnnualYieldPercent > 0
+                                    ? Math.Round((goal.CurrentAmount * (goal.AnnualYieldPercent / 100m)) / 12m, 0)
+                                    : 0m;
+
+                                <div class="expense-row paid-row"
+                                     style="border-left-color: #38bdf8; align-items: stretch; flex-direction: column; gap: 10px;"
+                                     tabindex="0"
+                                     @onclick="() => OpenSavingsGoalDetail(goal)"
+                                     @onkeydown="(e) => HandleSavingsGoalKeyDown(e, goal)">
+
+                                    <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
+                                        <div>
+                                            <div class="expense-title-line">
+                                                <span class="expense-title" style="font-size: 1.08rem;">@goal.Title</span>
+                                                <span class="badge">@goal.Category</span>
+                                                <span class="badge" style="background: rgba(56,189,248,0.2); color: #7dd3fc;">
+                                                    🏦 @goal.LocationOrInstrument
+                                                </span>
+                                                @if (goal.AnnualYieldPercent > 0)
+                                                {
+                                                    <span class="badge" style="background: rgba(16,185,129,0.2); color: #34d399;">
+                                                        📈 TNA @goal.AnnualYieldPercent% (+@FormatGoalCurrency(monthlyYieldEst, goal.Currency)/mes est.)
+                                                    </span>
+                                                }
+                                                <span class="badge badge-split">
+                                                    @GastubisService.GetSplitModeLabel(goal.SplitMode, ActivePeople, goal.OwnerPersonId)
+                                                </span>
+                                            </div>
+                                        </div>
+
+                                        <div style="text-align: right;" @onclick:stopPropagation="true">
+                                            <span style="font-size: 1.2rem; font-weight: 800; color: #34d399;">
+                                                @FormatGoalCurrency(goal.CurrentAmount, goal.Currency)
+                                            </span>
+                                            @if (goal.HasTarget)
+                                            {
+                                                <span style="font-size: 0.85rem; color: var(--text-muted);">
+                                                    / Meta: <b>@FormatGoalCurrency(goal.TargetAmount, goal.Currency)</b> (@goal.ProgressPercentage%)
+                                                </span>
+                                            }
+                                            else
+                                            {
+                                                <span class="badge" style="margin-left: 6px; background: rgba(56,189,248,0.18); color: #7dd3fc;">
+                                                    Ahorro libre
+                                                </span>
+                                            }
+                                            <button class="btn btn-sm btn-primary" style="margin-left: 10px;" @onclick="() => OpenSavingsGoalDetail(goal)">
+                                                + Aportar / Ver Detalle ↵
+                                            </button>
+                                            <button class="btn btn-sm btn-danger" style="margin-left: 4px;" @onclick="() => DeleteSavingsGoalAsync(goal.Id)">
+                                                🗑
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    <!-- Barra de Progreso hacia la Meta (solo si tiene meta definida) -->
+                                    @if (goal.HasTarget)
+                                    {
+                                        <div style="height: 11px; background: #0b1120; border-radius: 999px; overflow: hidden; border: 1px solid var(--border-color);">
+                                            <div style="width: @(goal.ProgressPercentage.ToString(CultureInfo.InvariantCulture))%; height: 100%; background: linear-gradient(90deg, #38bdf8, #10b981);"></div>
+                                        </div>
+                                    }
+
+                                    <!-- Desglose Individual de este Ahorro: Cuánto puso cada uno vs Su Meta Individual -->
+                                    <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; font-size: 0.8rem; color: var(--text-muted);">
+                                        <div style="display: flex; flex-wrap: wrap; gap: 14px;">
+                                            @foreach (var ts in targetSplits.Where(x => x.Percentage > 0))
+                                            {
+                                                var personActual = goal.Contributions
+                                                    .Where(c => string.Equals(c.PersonName, ts.Name, StringComparison.OrdinalIgnoreCase))
+                                                    .Sum(c => c.Amount);
+                                                <span>
+                                                    <span class="dot" style="width: 8px; height: 8px; background: @ts.ColorHex; margin-right: 3px;"></span>
+                                                    <b>@ts.Name (@ts.Percentage%):</b> puso <b style="color: #f8fafc;">@FormatGoalCurrency(personActual, goal.Currency)</b>
+                                                    @if (goal.HasTarget)
+                                                    {
+                                                        <span> de @FormatGoalCurrency(ts.Amount, goal.Currency)</span>
+                                                    }
+                                                </span>
+                                            }
+                                        </div>
+
+                                        <div>
+                                            @if (goal.HasTarget)
+                                            {
+                                                @if (goal.RemainingToGoal > 0)
+                                                {
+                                                    <span>Faltan: <b style="color: #fbbf24;">@FormatGoalCurrency(goal.RemainingToGoal, goal.Currency)</b></span>
+                                                    @if (goal.TargetDate.HasValue && goal.SuggestedMonthlySaving > 0)
+                                                    {
+                                                        <span style="margin-left: 10px; color: #a5b4fc;">
+                                                            • 📅 Cuota sugerida (@goal.MonthsRemaining meses hasta @goal.TargetDate.Value.ToString("MM/yyyy")):
+                                                            <b>@FormatGoalCurrency(goal.SuggestedMonthlySaving, goal.Currency)/mes</b>
+                                                        </span>
+                                                    }
+                                                }
+                                                else
+                                                {
+                                                    <span style="color: #34d399; font-weight: 700;">🎉 ¡Objetivo Alcanzado al 100%!</span>
+                                                }
+                                            }
+                                            else
+                                            {
+                                                <span style="color: var(--text-muted);">Sin meta fija — sumá aportes cuando quieras</span>
+                                            }
+                                        </div>
+                                    </div>
+                                </div>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+        </main>
+    </div>
+
+    <!-- MODAL DRILL-DOWN: ADENTRO DE UN GASTO (EJ. "COMPRAS DEL SÚPER" O "ALQUILER") -->
+    @if (ActiveExpense != null)
+    {
+        var modalSplits = Service.CalculateSingleExpenseSplit(ActiveExpense, ActivePeople);
+
+        <div class="modal-backdrop" @onclick="CloseExpenseDetail">
+            <div class="modal-panel" @onclick:stopPropagation="true">
+                <div class="card-header" style="border-bottom: 1px solid var(--border-color); padding-bottom: 12px;">
+                    <div>
+                        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                            <h2 style="font-size: 1.3rem;">🔎 @ActiveExpense.Title</h2>
+                            <span class="badge">@ActiveExpense.Category</span>
+                            <span class="badge">@ActiveExpense.Date.ToString("dd/MM/yyyy")</span>
+                        </div>
+                        <p style="font-size: 0.8rem; color: var(--text-muted); margin-top: 3px;">
+                            Detalle de porcentaje y monto por persona. Presioná <kbd>Esc</kbd> para volver.
+                        </p>
+                    </div>
+                    <button class="btn btn-sm" @onclick="CloseExpenseDetail">Cerrar (Esc) ✕</button>
+                </div>
+
+                <!-- CONFIGURACIÓN DE DIVISIÓN Y ESTADO DE ESTE GASTO -->
+                <div style="background: rgba(15,23,42,0.65); border: 1px solid var(--border-color); border-radius: 10px; padding: 12px; margin-bottom: 14px;">
+                    <div class="form-row" style="margin-bottom: 8px;">
+                        <div>
+                            <label class="form-label">Modo de División entre Sueldos</label>
+                            <select class="select" value="@ActiveExpense.SplitMode" @onchange="HandleActiveSplitModeChange">
+                                <option value="@SplitMode.ProportionalToIncome">Equitativo (% según Sueldo)</option>
+                                <option value="@SplitMode.EqualParts">Partes Iguales (50/50)</option>
+                                <option value="@SplitMode.Individual">Individual (100% una persona)</option>
+                            </select>
+                        </div>
+                        @if (ActiveExpense.SplitMode == SplitMode.Individual)
+                        {
+                            <div>
+                                <label class="form-label">Persona asignada</label>
+                                <select class="select" value="@ActiveExpense.OwnerPersonId" @onchange="HandleActiveOwnerChange">
+                                    @foreach (var p in ActivePeople)
+                                    {
+                                        <option value="@p.Id">@p.Name</option>
+                                    }
+                                </select>
+                            </div>
+                        }
+                        <div>
+                            <label class="form-label">Estado de Pago</label>
+                            <button class="btn @(ActiveExpense.IsPaid ? "btn-green" : "btn-amber")"
+                                    style="width: 100%; justify-content: center;"
+                                    @onclick="ToggleActiveExpensePaidAsync">
+                                @(ActiveExpense.IsPaid ? "☑ Pagado (Click para marcar A pagar)" : "☐ A pagar este mes (Click para tildar Pago)")
+                            </button>
+                        </div>
+                        <div>
+                            <label class="form-label">Tipo de Gasto</label>
+                            <button class="btn @(ActiveExpense.Status == ExpenseStatus.Paid ? "" : "btn-amber")"
+                                    style="width: 100%; justify-content: center;"
+                                    @onclick="ToggleActiveExpenseStatusAsync">
+                                @(ActiveExpense.Status == ExpenseStatus.Paid ? "📋 Gasto del mes (Pasar a Reserva)" : "📌 Reserva Futura (Pasar a Gasto del mes)")
+                            </button>
+                        </div>
+                        <div>
+                            <label class="form-label">Repetición Mensual</label>
+                            <button class="btn @(ActiveExpense.IsRecurringMonthly ? "btn-primary" : "")"
+                                    style="width: 100%; justify-content: center;"
+                                    @onclick="ToggleActiveExpenseRecurringAsync">
+                                @(ActiveExpense.IsRecurringMonthly ? "🔁 Se repite mes a mes (Click para quitar)" : "1️⃣ Gasto único (Click para hacer Mensual)")
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Barra de proporción visual de este gasto -->
+                    @if (modalSplits.Count > 0)
+                    {
+                        <div class="split-bar-track" style="margin: 10px 0;">
+                            @foreach (var s in modalSplits.Where(x => x.Percentage > 0))
+                            {
+                                <div style="width: @(s.Percentage.ToString(CultureInfo.InvariantCulture))%; background: @s.ColorHex;"
+                                     title="@s.Name: @s.Percentage% (@FormatCurrency(s.Amount))"></div>
+                            }
+                        </div>
+                    }
+
+                    <!-- Cuánto paga cada uno y qué PORCENTAJE representa en ESTE gasto -->
+                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-top: 8px; padding-top: 8px; border-top: 1px dashed rgba(148,163,184,0.2);">
+                        @foreach (var kv in modalSplits)
+                        {
+                            <div style="background: rgba(2,6,23,0.45); border: 1px solid var(--border-color); border-radius: 8px; padding: 9px 12px; display: flex; justify-content: space-between; align-items: center;">
+                                <div>
+                                    <div style="display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 0.9rem;">
+                                        <span class="dot" style="background: @kv.ColorHex"></span>
+                                        <span>@kv.Name</span>
+                                        <span class="badge" style="background: rgba(99,102,241,0.25); color: #c7d2fe;">@kv.Percentage%</span>
+                                    </div>
+                                    <div style="font-size: 0.74rem; color: var(--text-muted); margin-top: 2px;">
+                                        Corresponde el <b>@kv.Percentage%</b> de este gasto
+                                    </div>
+                                </div>
+                                <div style="font-size: 1.05rem; font-weight: 800; color: #fbbf24;">
+                                    @FormatCurrency(kv.Amount)
+                                </div>
+                            </div>
+                        }
+                    </div>
+
+                    <div style="text-align: right; margin-top: 10px; font-size: 1.1rem; font-weight: 800; color: #34d399;">
+                        Total del Gasto (100%): @FormatCurrency(ActiveExpense.TotalAmount)
+                    </div>
+                </div>
+
+                <!-- AGREGAR GASTO ESPECÍFICO ADENTRO (EJ. CARNE, LECHE, VERDULERÍA) -->
+                <div style="background: rgba(99, 102, 241, 0.1); border: 1px solid rgba(99, 102, 241, 0.35); border-radius: 10px; padding: 12px; margin-bottom: 14px;">
+                    <div style="font-weight: 700; font-size: 0.85rem; margin-bottom: 8px; color: #a5b4fc;">
+                        ➕ Agregar gasto específico dentro de "@ActiveExpense.Title"
+                    </div>
+                    <div style="display: grid; grid-template-columns: 2fr 1fr 80px auto; gap: 8px; align-items: end;">
+                        <div>
+                            <label class="form-label">Nombre del ítem (ej: Carnicería, Leche, Expensas)</label>
+                            <input id="subItemNameInput" class="input"
+                                   @bind="NewSubItem.Name" @bind:event="oninput"
+                                   @onkeydown="HandleSubItemKeyDown"
+                                   placeholder="Nombre del gasto específico..." />
+                        </div>
+                        <div>
+                            <label class="form-label">Monto Unitario ($)</label>
+                            <input class="input" type="number" step="100"
+                                   @bind="NewSubItem.Amount" @bind:event="oninput"
+                                   @onkeydown="HandleSubItemKeyDown" />
+                        </div>
+                        <div>
+                            <label class="form-label">Cant.</label>
+                            <input class="input" type="number" min="1"
+                                   @bind="NewSubItem.Quantity"
+                                   @onkeydown="HandleSubItemKeyDown" />
+                        </div>
+                        <button class="btn btn-primary" @onclick="AddSubItemAsync">
+                            Sumar ↵
+                        </button>
+                    </div>
+                </div>
+
+                <!-- TABLA DE GASTOS ESPECÍFICOS ADENTRO -->
+                @if (ActiveExpense.Items.Count == 0)
+                {
+                    <div style="padding: 18px; text-align: center; background: rgba(15,23,42,0.4); border-radius: 10px; margin-bottom: 12px;">
+                        <p style="color: var(--text-muted); font-size: 0.86rem; margin-bottom: 8px;">
+                            Este gasto todavía no tiene sub-ítems desglosados y usa su monto directo de <b>@FormatCurrency(ActiveExpense.BaseAmount)</b>.
+                        </p>
+                        <div style="display: inline-flex; align-items: center; gap: 8px;">
+                            <label class="form-label" style="margin: 0;">Cambiar monto directo ($):</label>
+                            <input class="input" style="width: 150px;" type="number" step="500"
+                                   @bind="ActiveExpense.BaseAmount" />
+                            <button class="btn btn-sm btn-primary" @onclick="SaveActiveExpenseBaseAmountAsync">Actualizar</button>
+                        </div>
+                    </div>
+                }
+                else
+                {
+                    <table class="subitem-table">
+                        <thead>
+                            <tr>
+                                <th>Gasto específico / Producto</th>
+                                <th>Cant.</th>
+                                <th>Subtotal</th>
+                                <th>División (% y Aporte de cada uno)</th>
+                                <th style="text-align: right;">Acción</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var item in ActiveExpense.Items)
+                            {
+                                var itemSubtotal = item.Amount * item.Quantity;
+                                var itemSplits = Service.CalculateAmountSplit(itemSubtotal, ActiveExpense.SplitMode, ActiveExpense.OwnerPersonId, ActivePeople);
+                                <tr>
+                                    <td>
+                                        <b>@item.Name</b>
+                                        @if (item.Quantity > 1)
+                                        {
+                                            <div style="font-size: 0.72rem; color: var(--text-muted);">@FormatCurrency(item.Amount) c/u</div>
+                                        }
+                                    </td>
+                                    <td>@item.Quantity</td>
+                                    <td><strong style="color: #34d399;">@FormatCurrency(itemSubtotal)</strong></td>
+                                    <td>
+                                        <div style="display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.78rem;">
+                                            @foreach (var s in itemSplits)
+                                            {
+                                                <span style="background: rgba(15,23,42,0.8); border: 1px solid var(--border-color); padding: 2px 7px; border-radius: 6px;">
+                                                    <span class="dot" style="width: 7px; height: 7px; background: @s.ColorHex; margin-right: 3px;"></span>
+                                                    <b>@s.Name (@s.Percentage%):</b> @FormatCurrency(s.Amount)
+                                                </span>
+                                            }
+                                        </div>
+                                    </td>
+                                    <td style="text-align: right;">
+                                        <button class="btn btn-sm btn-danger" @onclick="() => DeleteSubItemAsync(item.Id)">✕</button>
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                }
+            </div>
+        </div>
+    }
+
+    <!-- MODAL DRILL-DOWN: ADENTRO DE UN OBJETIVO DE AHORRO -->
+    @if (ActiveSavingsGoal != null)
+    {
+        var goalSplits = Service.CalculateAmountSplit(ActiveSavingsGoal.TargetAmount, ActiveSavingsGoal.SplitMode, ActiveSavingsGoal.OwnerPersonId, ActivePeople);
+
+        <div class="modal-backdrop" @onclick="CloseSavingsGoalDetail">
+            <div class="modal-panel" @onclick:stopPropagation="true">
+                <div class="card-header" style="border-bottom: 1px solid var(--border-color); padding-bottom: 12px;">
+                    <div>
+                        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                            <h2 style="font-size: 1.3rem;">🐷 @ActiveSavingsGoal.Title</h2>
+                            <span class="badge">@ActiveSavingsGoal.Category</span>
+                            <span class="badge" style="background: rgba(56,189,248,0.2); color: #7dd3fc;">
+                                🏦 @ActiveSavingsGoal.LocationOrInstrument
+                            </span>
+                        </div>
+                        <p style="font-size: 0.8rem; color: var(--text-muted); margin-top: 3px;">
+                            Registrá aportes o retiros, mirá el progreso individual de cada uno y el historial. Presioná <kbd>Esc</kbd> para volver.
+                        </p>
+                    </div>
+                    <button class="btn btn-sm" @onclick="CloseSavingsGoalDetail">Cerrar (Esc) ✕</button>
+                </div>
+
+                <!-- PROGRESO Y DESGLOSE POR PERSONA DENTRO DE ESTE AHORRO -->
+                <div style="background: rgba(15,23,42,0.65); border: 1px solid var(--border-color); border-radius: 10px; padding: 14px; margin-bottom: 14px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 8px;">
+                        <div>
+                            <span style="font-size: 0.82rem; color: var(--text-muted);">Ahorrado actual:</span>
+                            <strong style="font-size: 1.3rem; color: #34d399; margin-left: 6px;">
+                                @FormatGoalCurrency(ActiveSavingsGoal.CurrentAmount, ActiveSavingsGoal.Currency)
+                            </strong>
+                            @if (ActiveSavingsGoal.HasTarget)
+                            {
+                                <span style="font-size: 0.88rem; color: var(--text-muted); margin-left: 6px;">
+                                    de @FormatGoalCurrency(ActiveSavingsGoal.TargetAmount, ActiveSavingsGoal.Currency) (@ActiveSavingsGoal.ProgressPercentage%)
+                                </span>
+                            }
+                            else
+                            {
+                                <span class="badge" style="margin-left: 8px; background: rgba(56,189,248,0.2); color: #7dd3fc;">
+                                    Ahorro libre (sin meta fija)
+                                </span>
+                            }
+                        </div>
+                        <div style="font-size: 0.85rem;">
+                            @if (ActiveSavingsGoal.HasTarget)
+                            {
+                                @if (ActiveSavingsGoal.RemainingToGoal > 0)
+                                {
+                                    <span>Faltan: <b style="color: #fbbf24;">@FormatGoalCurrency(ActiveSavingsGoal.RemainingToGoal, ActiveSavingsGoal.Currency)</b></span>
+                                }
+                                else
+                                {
+                                    <span style="color: #34d399; font-weight: 700;">🎉 ¡Meta superada!</span>
+                                }
+                            }
+                        </div>
+                    </div>
+
+                    @if (ActiveSavingsGoal.HasTarget)
+                    {
+                        <div style="height: 12px; background: #0b1120; border-radius: 999px; overflow: hidden; border: 1px solid var(--border-color); margin-bottom: 12px;">
+                            <div style="width: @(ActiveSavingsGoal.ProgressPercentage.ToString(CultureInfo.InvariantCulture))%; height: 100%; background: linear-gradient(90deg, #38bdf8, #10b981);"></div>
+                        </div>
+                    }
+
+                    <!-- Tarjetas de participación individual en este objetivo -->
+                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px;">
+                        @foreach (var gs in goalSplits.Where(x => x.Percentage > 0))
+                        {
+                            var personSaved = ActiveSavingsGoal.Contributions
+                                .Where(c => string.Equals(c.PersonName, gs.Name, StringComparison.OrdinalIgnoreCase))
+                                .Sum(c => c.Amount);
+                            var personRemaining = ActiveSavingsGoal.HasTarget ? Math.Max(0m, gs.Amount - personSaved) : 0m;
+                            var personSuggestedMonthly = ActiveSavingsGoal.HasTarget && ActiveSavingsGoal.MonthsRemaining > 0 && personRemaining > 0
+                                ? Math.Round(personRemaining / ActiveSavingsGoal.MonthsRemaining, 0)
+                                : 0m;
+
+                            <div style="background: rgba(2,6,23,0.5); border: 1px solid var(--border-color); border-radius: 8px; padding: 10px 12px;">
+                                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+                                    <div style="display: flex; align-items: center; gap: 6px; font-weight: 700;">
+                                        <span class="dot" style="background: @gs.ColorHex"></span>
+                                        <span>@gs.Name</span>
+                                        <span class="badge" style="background: rgba(99,102,241,0.25); color: #c7d2fe;">@gs.Percentage%</span>
+                                    </div>
+                                    <strong style="color: #34d399;">@FormatGoalCurrency(personSaved, ActiveSavingsGoal.Currency)</strong>
+                                </div>
+                                @if (ActiveSavingsGoal.HasTarget)
+                                {
+                                    <div style="font-size: 0.75rem; color: var(--text-muted);">
+                                        Meta individual (@gs.Percentage%): <b>@FormatGoalCurrency(gs.Amount, ActiveSavingsGoal.Currency)</b>
+                                        @if (personRemaining > 0)
+                                        {
+                                            <span> • Le falta: <b style="color: #fbbf24;">@FormatGoalCurrency(personRemaining, ActiveSavingsGoal.Currency)</b></span>
+                                        }
+                                    </div>
+                                    @if (personSuggestedMonthly > 0)
+                                    {
+                                        <div style="margin-top: 6px; display: flex; justify-content: space-between; align-items: center; font-size: 0.74rem; color: #a5b4fc;">
+                                            <span>Cuota sugerida: <b>@FormatGoalCurrency(personSuggestedMonthly, ActiveSavingsGoal.Currency)/mes</b></span>
+                                            <button class="btn btn-sm btn-primary" style="padding: 2px 7px; font-size: 0.7rem;"
+                                                    @onclick="() => QuickContributeSuggestedAsync(gs.Name, personSuggestedMonthly)">
+                                                + Aportar cuota
+                                            </button>
+                                        </div>
+                                    }
+                                }
+                                else
+                                {
+                                    <div style="font-size: 0.75rem; color: var(--text-muted);">
+                                        Aporte acumulado en este ahorro libre
+                                    </div>
+                                }
+                            </div>
+                        }
+                    </div>
+                </div>
+
+                <!-- FORMULARIO PARA APORTAR O RETIRAR FONDOS -->
+                <div style="background: rgba(56, 189, 248, 0.09); border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 10px; padding: 12px; margin-bottom: 14px;">
+                    <div style="font-weight: 700; font-size: 0.85rem; margin-bottom: 8px; color: #7dd3fc;">
+                        💰 Registrar Movimiento en "@ActiveSavingsGoal.Title" (@ActiveSavingsGoal.Currency)
+                    </div>
+                    <div style="display: grid; grid-template-columns: 1.2fr 1fr 1.5fr auto auto; gap: 8px; align-items: end;">
+                        <div>
+                            <label class="form-label">Persona</label>
+                            <select class="select" @bind="NewContributionPersonName">
+                                @foreach (var p in ActivePeople)
+                                {
+                                    <option value="@p.Name">@p.Name</option>
+                                }
+                            </select>
+                        </div>
+                        <div>
+                            <label class="form-label">Monto (@ActiveSavingsGoal.Currency)</label>
+                            <input id="contributionAmountInput" class="input" type="number" step="1000"
+                                   @bind="NewContributionAmount" @bind:event="oninput"
+                                   @onkeydown="HandleContributionKeyDown" />
+                        </div>
+                        <div>
+                            <label class="form-label">Nota / Concepto (opcional)</label>
+                            <input class="input" @bind="NewContributionNote" @bind:event="oninput"
+                                   @onkeydown="HandleContributionKeyDown"
+                                   placeholder="Ej: Ahorro del mes, Aguinaldo, Intereses..." />
+                        </div>
+                        <button class="btn btn-green" @onclick="() => AddContributionAsync(false)">
+                            + Depositar ↵
+                        </button>
+                        <button class="btn btn-danger" @onclick="() => AddContributionAsync(true)" title="Registrar retiro o uso de este ahorro">
+                            - Retirar
+                        </button>
+                    </div>
+                </div>
+
+                <!-- HISTORIAL DE APORTES Y RETIROS -->
+                <h4 style="font-size: 0.9rem; margin-bottom: 8px; color: var(--text-muted);">
+                    📜 Historial de Aportes y Retiros (@ActiveSavingsGoal.Contributions.Count movimientos)
+                </h4>
+                @if (ActiveSavingsGoal.Contributions.Count == 0)
+                {
+                    <div style="padding: 16px; text-align: center; color: var(--text-muted); font-size: 0.85rem;">
+                        Todavía no hay movimientos registrados en este ahorro.
+                    </div>
+                }
+                else
+                {
+                    <table class="subitem-table">
+                        <thead>
+                            <tr>
+                                <th>Fecha</th>
+                                <th>Persona</th>
+                                <th>Nota</th>
+                                <th>Movimiento</th>
+                                <th style="text-align: right;">Acción</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var c in ActiveSavingsGoal.Contributions)
+                            {
+                                <tr>
+                                    <td>@c.Date.ToString("dd/MM/yyyy")</td>
+                                    <td><b>@c.PersonName</b></td>
+                                    <td>@(string.IsNullOrWhiteSpace(c.Note) ? "—" : c.Note)</td>
+                                    <td>
+                                        <strong style="color: @(c.Amount >= 0 ? "#34d399" : "#f87171")">
+                                            @(c.Amount >= 0 ? "+" : "")@FormatGoalCurrency(c.Amount, ActiveSavingsGoal.Currency)
+                                        </strong>
+                                    </td>
+                                    <td style="text-align: right;">
+                                        <button class="btn btn-sm btn-danger" @onclick="() => DeleteContributionAsync(c.Id)">✕</button>
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                }
+            </div>
+        </div>
+    }
+</div>
+
+@code {
+    private int CurrentYear = DateTime.Today.Year;
+    private int CurrentMonth = DateTime.Today.Month;
+    private string ActiveTab = "gastos";
+    private string SearchQuery = string.Empty;
+    private string PaymentFilter = "all";
+    private DateTime? SelectedDayFilter = null;
+    private bool IncludeReservedInSummary = false;
+
+    private List<PersonIncome> People = new();
+    private bool HasConfiguredIncomesForMonth = true;
+    private bool ShowMonthlyIncomeEditor = false;
+    private Dictionary<int, decimal> PreviousMonthIncomes = new();
+    private Dictionary<int, decimal> DraftMonthlyIncomes = new();
+
+    private List<Expense> MonthExpenses = new();
+    private List<Expense> AllReservedExpenses = new();
+    private List<MonthlyShoot> Shoots = new();
+    private List<SavingsGoal> SavingsGoals = new();
+    private List<string> SavedCategories = new();
+
+    private bool IsNewExpenseExpanded = false;
+    private bool IsNewGoalExpanded = false;
+    private bool IsCalendarExpanded = false;
+
+    private bool ShowCategoryDropdown = false;
+    private bool ShowExpenseDatePicker = false;
+    private int ExpensePickerYear = DateTime.Today.Year;
+    private int ExpensePickerMonth = DateTime.Today.Month;
+
+    private bool ShowGoalDatePicker = false;
+    private int GoalPickerYear = DateTime.Today.AddMonths(6).Year;
+    private int GoalPickerMonth = DateTime.Today.AddMonths(6).Month;
+
+    private List<string> FilteredSavedCategories => string.IsNullOrWhiteSpace(NewExpense.Category)
+        ? SavedCategories
+        : SavedCategories
+            .Where(c => c.Contains(NewExpense.Category.Trim(), StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+    private decimal UsdExchangeRate = 1200m;
+
+    private SavingsGoal NewGoal = new()
+    {
+        Category = "🛟 Emergencia",
+        Currency = "ARS",
+        SplitMode = SplitMode.ProportionalToIncome,
+        LocationOrInstrument = "Billetera / FCI",
+        TargetDate = null
+    };
+    private decimal NewGoalInitialDeposit = 0m;
+    private SavingsGoal? ActiveSavingsGoal = null;
+    private string NewContributionPersonName = string.Empty;
+    private decimal NewContributionAmount = 0m;
+    private string NewContributionNote = string.Empty;
+
+    private Expense NewExpense = new()
+    {
+        Date = DateTime.Today,
+        Category = "Supermercado",
+        SplitMode = SplitMode.ProportionalToIncome,
+        Status = ExpenseStatus.Paid,
+        IsPaid = false
+    };
+
+    private Expense? ActiveExpense = null;
+    private ExpenseItem NewSubItem = new() { Quantity = 1 };
+
+    private int SelectedExpenseIndex = 0;
+    private string LastKeyPressed = string.Empty;
+
+    private bool ShowPersonForm = false;
+    private PersonIncome EditingPerson = new() { ColorHex = "#10b981", IsActive = true };
+
+    private string NewShootLabel = string.Empty;
+    private string ShootFeedbackMessage = string.Empty;
+    private MonthlyShoot? SelectedShoot = null;
+    private ShootSnapshotData? SelectedShootData = null;
+
+    private List<PersonIncome> ActivePeople => People.Where(p => p.IsActive).ToList();
+
+    private List<Expense> DisplayedExpenses => MonthExpenses
+        .Where(e => !SelectedDayFilter.HasValue || e.Date.Date == SelectedDayFilter.Value.Date)
+        .Where(e => PaymentFilter switch
+        {
+            "paid" => e.IsPaid,
+            "pending" => !e.IsPaid && e.Status == ExpenseStatus.Paid,
+            _ => true
+        })
+        .Where(e => string.IsNullOrWhiteSpace(SearchQuery)
+            || e.Title.Contains(SearchQuery, StringComparison.OrdinalIgnoreCase)
+            || e.Category.Contains(SearchQuery, StringComparison.OrdinalIgnoreCase)
+            || e.Items.Any(i => i.Name.Contains(SearchQuery, StringComparison.OrdinalIgnoreCase)))
+        .ToList();
+
+    private decimal TotalMonthExpenses => MonthExpenses.Where(e => e.Status == ExpenseStatus.Paid).Sum(e => e.TotalAmount);
+    private decimal TotalActuallyPaidMonth => MonthExpenses.Where(e => e.Status == ExpenseStatus.Paid && e.IsPaid).Sum(e => e.TotalAmount);
+    private decimal TotalPendingToPayMonth => MonthExpenses.Where(e => e.Status == ExpenseStatus.Paid && !e.IsPaid).Sum(e => e.TotalAmount);
+    private decimal TotalReservedMonth => MonthExpenses.Where(e => e.Status == ExpenseStatus.ReservedFuture).Sum(e => e.TotalAmount);
+    private decimal TotalActiveIncome => ActivePeople.Sum(p => p.MonthlyIncome);
+    private decimal EffectiveTotalForSplit => IncludeReservedInSummary ? (TotalMonthExpenses + TotalReservedMonth) : TotalMonthExpenses;
+    private decimal RemainingCombined => TotalActiveIncome - EffectiveTotalForSplit;
+
+    private decimal TotalSavedArs => SavingsGoals.Where(g => g.Currency == "ARS").Sum(g => g.CurrentAmount);
+    private decimal TotalTargetArs => SavingsGoals.Where(g => g.Currency == "ARS").Sum(g => g.TargetAmount);
+    private decimal TotalSavedUsd => SavingsGoals.Where(g => g.Currency == "USD").Sum(g => g.CurrentAmount);
+    private decimal TotalTargetUsd => SavingsGoals.Where(g => g.Currency == "USD").Sum(g => g.TargetAmount);
+    private decimal ConsolidatedSavingsArs => TotalSavedArs + (TotalSavedUsd * UsdExchangeRate);
+    private decimal ConsolidatedSavingsUsd => UsdExchangeRate > 0 ? Math.Round(ConsolidatedSavingsArs / UsdExchangeRate, 1) : TotalSavedUsd;
+
+    private List<PersonSavingsSummary> PersonSavingsSummaries =>
+        Service.CalculatePersonSavingsSummaries(ActivePeople, SavingsGoals);
+
+    private List<PersonShareSummary> PersonSummaries =>
+        Service.CalculatePersonShares(ActivePeople, MonthExpenses, IncludeReservedInSummary);
+
+    private string CurrentMonthLabel => new DateTime(CurrentYear, CurrentMonth, 1)
+        .ToString("MMMM yyyy", new CultureInfo("es-AR"));
+
+    private string CurrentMonthShort => new DateTime(CurrentYear, CurrentMonth, 1)
+        .ToString("MMM yyyy", new CultureInfo("es-AR"));
+
+    private int DaysInCurrentMonth => DateTime.DaysInMonth(CurrentYear, CurrentMonth);
+
+    private int LeadingEmptyDays => GetLeadingEmptyDays(CurrentYear, CurrentMonth);
+
+    private static int GetLeadingEmptyDays(int year, int month)
+    {
+        var firstDay = new DateTime(year, month, 1).DayOfWeek;
+        // Convert Sunday=0..Saturday=6 into Monday=0..Sunday=6
+        return firstDay == DayOfWeek.Sunday ? 6 : ((int)firstDay - 1);
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        await ReloadAllAsync();
+    }
+
+    private async Task ReloadAllAsync()
+    {
+        var incomeResult = await Service.GetPeopleForMonthAsync(CurrentYear, CurrentMonth);
+        People = incomeResult.People;
+        HasConfiguredIncomesForMonth = incomeResult.HasConfiguredIncomes;
+        PreviousMonthIncomes = incomeResult.PreviousMonthIncomes;
+
+        SyncDraftMonthlyIncomes();
+
+        MonthExpenses = await Service.GetExpensesForMonthAsync(CurrentYear, CurrentMonth);
+        AllReservedExpenses = await Service.GetAllReservedFutureExpensesAsync();
+        Shoots = await Service.GetShootsAsync();
+        SavingsGoals = await Service.GetSavingsGoalsAsync();
+        SavedCategories = await Service.GetSavedCategoriesAsync();
+
+        if (string.IsNullOrWhiteSpace(NewContributionPersonName) && ActivePeople.Count > 0)
+        {
+            NewContributionPersonName = ActivePeople.First().Name;
+        }
+
+        if (ActiveExpense != null)
+        {
+            ActiveExpense = await Service.GetExpenseByIdAsync(ActiveExpense.Id);
+        }
+
+        if (ActiveSavingsGoal != null)
+        {
+            ActiveSavingsGoal = await Service.GetSavingsGoalByIdAsync(ActiveSavingsGoal.Id);
+        }
+    }
+
+    private void SyncDraftMonthlyIncomes()
+    {
+        var updated = new Dictionary<int, decimal>();
+        foreach (var p in People)
+        {
+            updated[p.Id] = p.MonthlyIncome;
+        }
+        DraftMonthlyIncomes = updated;
+    }
+
+    private void SyncNewExpenseDateToSelectedMonth()
+    {
+        if (NewExpense.Date.Year != CurrentYear || NewExpense.Date.Month != CurrentMonth)
+        {
+            var day = (CurrentYear == DateTime.Today.Year && CurrentMonth == DateTime.Today.Month)
+                ? DateTime.Today.Day
+                : 1;
+            NewExpense.Date = new DateTime(CurrentYear, CurrentMonth, day);
+        }
+    }
+
+    private decimal GetDraftIncome(int personId) =>
+        DraftMonthlyIncomes.TryGetValue(personId, out var val) ? val : 0m;
+
+    private void SetDraftIncome(int personId, ChangeEventArgs e)
+    {
+        if (e.Value != null && decimal.TryParse(e.Value.ToString(), NumberStyles.Any, CultureInfo.InvariantCulture, out var parsed))
+        {
+            DraftMonthlyIncomes[personId] = Math.Max(0m, parsed);
+        }
+        else if (e.Value != null && decimal.TryParse(e.Value.ToString(), NumberStyles.Any, new CultureInfo("es-AR"), out var parsedEs))
+        {
+            DraftMonthlyIncomes[personId] = Math.Max(0m, parsedEs);
+        }
+        else
+        {
+            DraftMonthlyIncomes[personId] = 0m;
+        }
+    }
+
+    private void OpenMonthlyIncomeEditor()
+    {
+        SyncDraftMonthlyIncomes();
+        ShowMonthlyIncomeEditor = true;
+    }
+
+    private void FillDraftFromPreviousMonth()
+    {
+        foreach (var p in ActivePeople)
+        {
+            if (PreviousMonthIncomes.TryGetValue(p.Id, out var prevVal))
+            {
+                DraftMonthlyIncomes[p.Id] = prevVal;
+            }
+        }
+    }
+
+    private async Task SaveMonthlyIncomesAsync()
+    {
+        await Service.SaveMonthlyIncomesAsync(CurrentYear, CurrentMonth, DraftMonthlyIncomes);
+        ShowMonthlyIncomeEditor = false;
+        await ReloadAllAsync();
+    }
+
+    private async Task HandleMonthlyIncomeEditorKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter")
+        {
+            await SaveMonthlyIncomesAsync();
+        }
+    }
+
+    private async Task PrevMonth()
+    {
+        var dt = new DateTime(CurrentYear, CurrentMonth, 1).AddMonths(-1);
+        CurrentYear = dt.Year;
+        CurrentMonth = dt.Month;
+        SelectedDayFilter = null;
+        ShowMonthlyIncomeEditor = false;
+        SyncNewExpenseDateToSelectedMonth();
+        await ReloadAllAsync();
+    }
+
+    private async Task NextMonth()
+    {
+        var dt = new DateTime(CurrentYear, CurrentMonth, 1).AddMonths(1);
+        CurrentYear = dt.Year;
+        CurrentMonth = dt.Month;
+        SelectedDayFilter = null;
+        ShowMonthlyIncomeEditor = false;
+        SyncNewExpenseDateToSelectedMonth();
+        await ReloadAllAsync();
+    }
+
+    private async Task GoToToday()
+    {
+        CurrentYear = DateTime.Today.Year;
+        CurrentMonth = DateTime.Today.Month;
+        SelectedDayFilter = null;
+        ShowMonthlyIncomeEditor = false;
+        SyncNewExpenseDateToSelectedMonth();
+        await ReloadAllAsync();
+    }
+
+    private async Task GoToMonth(int year, int month)
+    {
+        CurrentYear = year;
+        CurrentMonth = month;
+        SelectedDayFilter = null;
+        ShowMonthlyIncomeEditor = false;
+        ActiveTab = "gastos";
+        SyncNewExpenseDateToSelectedMonth();
+        await ReloadAllAsync();
+    }
+
+    private void SetTab(string tab)
+    {
+        ActiveTab = tab;
+        ShowCategoryDropdown = false;
+        ShowExpenseDatePicker = false;
+        ShowGoalDatePicker = false;
+    }
+
+    private async Task ToggleNewExpensePanelAsync()
+    {
+        IsNewExpenseExpanded = !IsNewExpenseExpanded;
+        ShowCategoryDropdown = false;
+        ShowExpenseDatePicker = false;
+        if (IsNewExpenseExpanded)
+        {
+            SyncNewExpenseDateToSelectedMonth();
+            await JS.InvokeVoidAsync("gastubisFocus.focusElement", "newExpenseTitleInput");
+        }
+    }
+
+    private async Task ToggleNewGoalPanelAsync()
+    {
+        IsNewGoalExpanded = !IsNewGoalExpanded;
+        ShowGoalDatePicker = false;
+        if (IsNewGoalExpanded)
+        {
+            await JS.InvokeVoidAsync("gastubisFocus.focusElement", "newGoalTitleInput");
+        }
+    }
+
+    private void OpenCategoryDropdown()
+    {
+        ShowExpenseDatePicker = false;
+        ShowCategoryDropdown = true;
+    }
+
+    private void ToggleCategoryDropdown()
+    {
+        ShowExpenseDatePicker = false;
+        ShowCategoryDropdown = !ShowCategoryDropdown;
+    }
+
+    private async Task CloseCategoryDropdownDelayed()
+    {
+        await Task.Delay(140);
+        ShowCategoryDropdown = false;
+    }
+
+    private void SelectSavedCategory(string category)
+    {
+        NewExpense.Category = category;
+        ShowCategoryDropdown = false;
+    }
+
+    private void HandleCategoryInputKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Escape" || e.Key == "Enter")
+        {
+            ShowCategoryDropdown = false;
+        }
+    }
+
+    private void ToggleExpenseDatePicker()
+    {
+        ShowCategoryDropdown = false;
+        ShowExpenseDatePicker = !ShowExpenseDatePicker;
+        if (ShowExpenseDatePicker)
+        {
+            ExpensePickerYear = NewExpense.Date.Year;
+            ExpensePickerMonth = NewExpense.Date.Month;
+        }
+    }
+
+    private void PrevExpensePickerMonth()
+    {
+        var dt = new DateTime(ExpensePickerYear, ExpensePickerMonth, 1).AddMonths(-1);
+        ExpensePickerYear = dt.Year;
+        ExpensePickerMonth = dt.Month;
+    }
+
+    private void NextExpensePickerMonth()
+    {
+        var dt = new DateTime(ExpensePickerYear, ExpensePickerMonth, 1).AddMonths(1);
+        ExpensePickerYear = dt.Year;
+        ExpensePickerMonth = dt.Month;
+    }
+
+    private void SelectExpenseDate(DateTime date)
+    {
+        NewExpense.Date = date;
+        ExpensePickerYear = date.Year;
+        ExpensePickerMonth = date.Month;
+        ShowExpenseDatePicker = false;
+    }
+
+    private void ToggleGoalDatePicker()
+    {
+        ShowGoalDatePicker = !ShowGoalDatePicker;
+        if (ShowGoalDatePicker)
+        {
+            var refDate = NewGoal.TargetDate ?? DateTime.Today.AddMonths(6);
+            GoalPickerYear = refDate.Year;
+            GoalPickerMonth = refDate.Month;
+        }
+    }
+
+    private void PrevGoalPickerMonth()
+    {
+        var dt = new DateTime(GoalPickerYear, GoalPickerMonth, 1).AddMonths(-1);
+        GoalPickerYear = dt.Year;
+        GoalPickerMonth = dt.Month;
+    }
+
+    private void NextGoalPickerMonth()
+    {
+        var dt = new DateTime(GoalPickerYear, GoalPickerMonth, 1).AddMonths(1);
+        GoalPickerYear = dt.Year;
+        GoalPickerMonth = dt.Month;
+    }
+
+    private void SelectGoalDate(DateTime? date)
+    {
+        NewGoal.TargetDate = date;
+        ShowGoalDatePicker = false;
+    }
+
+    private void SelectCalendarDay(DateTime date)
+    {
+        SelectedDayFilter = date;
+        NewExpense.Date = date;
+        ActiveTab = "gastos";
+    }
+
+    private async Task PrepareNewFutureReservation()
+    {
+        ActiveTab = "gastos";
+        IsNewExpenseExpanded = true;
+        NewExpense.Status = ExpenseStatus.ReservedFuture;
+        NewExpense.Date = DateTime.Today.AddDays(15);
+        await JS.InvokeVoidAsync("gastubisFocus.focusElement", "newExpenseTitleInput");
+    }
+
+    private async Task CreateExpenseAndStayAsync()
+    {
+        if (string.IsNullOrWhiteSpace(NewExpense.Title)) return;
+
+        NewExpense.Category = string.IsNullOrWhiteSpace(NewExpense.Category) ? "General" : NewExpense.Category.Trim();
+        var saved = await Service.SaveExpenseAsync(NewExpense);
+        CurrentYear = saved.Date.Year;
+        CurrentMonth = saved.Date.Month;
+
+        ShowCategoryDropdown = false;
+        ShowExpenseDatePicker = false;
+
+        NewExpense = new Expense
+        {
+            Date = saved.Date,
+            Category = saved.Category,
+            SplitMode = saved.SplitMode,
+            Status = ExpenseStatus.Paid,
+            IsPaid = false
+        };
+
+        await ReloadAllAsync();
+        await JS.InvokeVoidAsync("gastubisFocus.focusElement", "newExpenseTitleInput");
+    }
+
+    private async Task CreateExpenseAndOpenSubItemsAsync()
+    {
+        if (string.IsNullOrWhiteSpace(NewExpense.Title)) return;
+
+        NewExpense.Category = string.IsNullOrWhiteSpace(NewExpense.Category) ? "General" : NewExpense.Category.Trim();
+        var saved = await Service.SaveExpenseAsync(NewExpense);
+        CurrentYear = saved.Date.Year;
+        CurrentMonth = saved.Date.Month;
+
+        ShowCategoryDropdown = false;
+        ShowExpenseDatePicker = false;
+
+        NewExpense = new Expense
+        {
+            Date = saved.Date,
+            Category = saved.Category,
+            SplitMode = saved.SplitMode,
+            Status = ExpenseStatus.Paid,
+            IsPaid = false
+        };
+
+        await ReloadAllAsync();
+        var fresh = await Service.GetExpenseByIdAsync(saved.Id);
+        if (fresh != null)
+        {
+            await OpenExpenseDetail(fresh, 0);
+        }
+    }
+
+    private async Task HandleNewExpenseKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter")
+        {
+            await CreateExpenseAndStayAsync();
+        }
+    }
+
+    private async Task DeleteExpenseAsync(int id)
+    {
+        await Service.DeleteExpenseAsync(id);
+        await ReloadAllAsync();
+    }
+
+    private async Task ConvertReservationToPaidAsync(int expenseId)
+    {
+        await Service.ToggleExpenseStatusAsync(expenseId);
+        await ReloadAllAsync();
+    }
+
+    private async Task OpenExpenseDetail(Expense exp, int index)
+    {
+        SelectedExpenseIndex = index;
+        ActiveExpense = await Service.GetExpenseByIdAsync(exp.Id);
+        NewSubItem = new ExpenseItem { Quantity = 1 };
+        StateHasChanged();
+        await JS.InvokeVoidAsync("gastubisFocus.focusElement", "subItemNameInput");
+    }
+
+    private void CloseExpenseDetail()
+    {
+        ActiveExpense = null;
+    }
+
+    private async Task AddSubItemAsync()
+    {
+        if (ActiveExpense == null || string.IsNullOrWhiteSpace(NewSubItem.Name)) return;
+
+        await Service.AddExpenseItemAsync(ActiveExpense.Id, new ExpenseItem
+        {
+            Name = NewSubItem.Name.Trim(),
+            Amount = NewSubItem.Amount,
+            Quantity = Math.Max(1, NewSubItem.Quantity)
+        });
+
+        NewSubItem = new ExpenseItem { Quantity = 1 };
+        await ReloadAllAsync();
+        await JS.InvokeVoidAsync("gastubisFocus.focusElement", "subItemNameInput");
+    }
+
+    private async Task HandleSubItemKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter")
+        {
+            await AddSubItemAsync();
+        }
+        else if (e.Key == "Escape")
+        {
+            CloseExpenseDetail();
+        }
+    }
+
+    private async Task DeleteSubItemAsync(int itemId)
+    {
+        await Service.DeleteExpenseItemAsync(itemId);
+        await ReloadAllAsync();
+    }
+
+    private async Task SaveActiveExpenseBaseAmountAsync()
+    {
+        if (ActiveExpense == null) return;
+        await Service.SaveExpenseAsync(ActiveExpense);
+        await ReloadAllAsync();
+    }
+
+    private async Task HandleActiveSplitModeChange(ChangeEventArgs e)
+    {
+        if (ActiveExpense == null || e.Value == null) return;
+        if (Enum.TryParse<SplitMode>(e.Value.ToString(), out var mode))
+        {
+            ActiveExpense.SplitMode = mode;
+            if (mode == SplitMode.Individual && ActiveExpense.OwnerPersonId == null && ActivePeople.Count > 0)
+            {
+                ActiveExpense.OwnerPersonId = ActivePeople.First().Id;
+            }
+            await Service.SaveExpenseAsync(ActiveExpense);
+            await ReloadAllAsync();
+        }
+    }
+
+    private async Task HandleActiveOwnerChange(ChangeEventArgs e)
+    {
+        if (ActiveExpense == null || e.Value == null) return;
+        if (int.TryParse(e.Value.ToString(), out var ownerId))
+        {
+            ActiveExpense.OwnerPersonId = ownerId;
+            await Service.SaveExpenseAsync(ActiveExpense);
+            await ReloadAllAsync();
+        }
+    }
+
+    private async Task ToggleActiveExpenseStatusAsync()
+    {
+        if (ActiveExpense == null) return;
+        await Service.ToggleExpenseStatusAsync(ActiveExpense.Id);
+        await ReloadAllAsync();
+    }
+
+    private async Task ToggleActiveExpensePaidAsync()
+    {
+        if (ActiveExpense == null) return;
+        await Service.ToggleExpensePaidAsync(ActiveExpense.Id);
+        await ReloadAllAsync();
+    }
+
+    private async Task ToggleExpensePaidFromListAsync(int expenseId)
+    {
+        await Service.ToggleExpensePaidAsync(expenseId);
+        await ReloadAllAsync();
+    }
+
+    private async Task ToggleActiveExpenseRecurringAsync()
+    {
+        if (ActiveExpense == null) return;
+        await Service.ToggleExpenseRecurringAsync(ActiveExpense.Id);
+        await ReloadAllAsync();
+    }
+
+    private async Task ToggleExpenseRecurringFromListAsync(int expenseId)
+    {
+        await Service.ToggleExpenseRecurringAsync(expenseId);
+        await ReloadAllAsync();
+    }
+
+    private bool ShouldPreventDefaultRowKey(string key) =>
+        key == "ArrowDown" || key == "ArrowUp" || key == "Enter" || key == " ";
+
+    private async Task HandleExpenseRowKeyDown(KeyboardEventArgs e, Expense exp, int index)
+    {
+        LastKeyPressed = e.Key;
+        if (e.Key == "Enter")
+        {
+            await OpenExpenseDetail(exp, index);
+        }
+        else if (e.Key == " ")
+        {
+            await ToggleExpensePaidFromListAsync(exp.Id);
+        }
+        else if (e.Key == "ArrowDown")
+        {
+            var next = Math.Min(DisplayedExpenses.Count - 1, index + 1);
+            SelectedExpenseIndex = next;
+            await JS.InvokeVoidAsync("gastubisFocus.focusElement", $"expense-row-{next}");
+        }
+        else if (e.Key == "ArrowUp")
+        {
+            var prev = Math.Max(0, index - 1);
+            SelectedExpenseIndex = prev;
+            await JS.InvokeVoidAsync("gastubisFocus.focusElement", $"expense-row-{prev}");
+        }
+    }
+
+    private void HandleGlobalKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Escape")
+        {
+            ShowCategoryDropdown = false;
+            ShowExpenseDatePicker = false;
+            ShowGoalDatePicker = false;
+            if (ActiveExpense != null) CloseExpenseDetail();
+            if (ActiveSavingsGoal != null) CloseSavingsGoalDetail();
+        }
+    }
+
+    private async Task CreateSavingsGoalAsync()
+    {
+        if (string.IsNullOrWhiteSpace(NewGoal.Title)) return;
+
+        NewGoal.TargetAmount = Math.Max(0m, NewGoal.TargetAmount);
+        ShowGoalDatePicker = false;
+
+        if (NewGoal.SplitMode == SplitMode.Individual && NewGoal.OwnerPersonId == null && ActivePeople.Count > 0)
+        {
+            NewGoal.OwnerPersonId = ActivePeople.First().Id;
+        }
+
+        var saved = await Service.SaveSavingsGoalAsync(NewGoal);
+
+        if (NewGoalInitialDeposit > 0 && ActivePeople.Count > 0)
+        {
+            var splits = Service.CalculateAmountSplit(NewGoalInitialDeposit, saved.SplitMode, saved.OwnerPersonId, ActivePeople);
+            foreach (var sp in splits.Where(x => x.Amount > 0))
+            {
+                var pEntity = ActivePeople.FirstOrDefault(p => p.Name == sp.Name);
+                await Service.AddSavingsContributionAsync(saved.Id, new SavingsContribution
+                {
+                    PersonId = pEntity?.Id,
+                    PersonName = sp.Name,
+                    Amount = Math.Round(sp.Amount, 0),
+                    Date = DateTime.Today,
+                    Note = "Aporte inicial"
+                });
+            }
+        }
+
+        NewGoal = new SavingsGoal
+        {
+            Category = saved.Category,
+            Currency = saved.Currency,
+            SplitMode = saved.SplitMode,
+            LocationOrInstrument = saved.LocationOrInstrument,
+            TargetDate = null
+        };
+        NewGoalInitialDeposit = 0m;
+
+        await ReloadAllAsync();
+        await JS.InvokeVoidAsync("gastubisFocus.focusElement", "newGoalTitleInput");
+    }
+
+    private async Task HandleNewGoalKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter")
+        {
+            await CreateSavingsGoalAsync();
+        }
+    }
+
+    private async Task OpenSavingsGoalDetail(SavingsGoal goal)
+    {
+        ActiveSavingsGoal = await Service.GetSavingsGoalByIdAsync(goal.Id);
+        if (ActivePeople.Count > 0 && string.IsNullOrWhiteSpace(NewContributionPersonName))
+        {
+            NewContributionPersonName = ActivePeople.First().Name;
+        }
+        StateHasChanged();
+        await JS.InvokeVoidAsync("gastubisFocus.focusElement", "contributionAmountInput");
+    }
+
+    private void CloseSavingsGoalDetail()
+    {
+        ActiveSavingsGoal = null;
+    }
+
+    private async Task HandleSavingsGoalKeyDown(KeyboardEventArgs e, SavingsGoal goal)
+    {
+        if (e.Key == "Enter")
+        {
+            await OpenSavingsGoalDetail(goal);
+        }
+    }
+
+    private async Task DeleteSavingsGoalAsync(int goalId)
+    {
+        if (ActiveSavingsGoal?.Id == goalId)
+        {
+            ActiveSavingsGoal = null;
+        }
+        await Service.DeleteSavingsGoalAsync(goalId);
+        await ReloadAllAsync();
+    }
+
+    private async Task AddContributionAsync(bool isWithdrawal)
+    {
+        if (ActiveSavingsGoal == null || NewContributionAmount <= 0) return;
+
+        var signedAmount = isWithdrawal ? -Math.Abs(NewContributionAmount) : Math.Abs(NewContributionAmount);
+        var personEntity = ActivePeople.FirstOrDefault(p => p.Name == NewContributionPersonName) ?? ActivePeople.FirstOrDefault();
+
+        await Service.AddSavingsContributionAsync(ActiveSavingsGoal.Id, new SavingsContribution
+        {
+            PersonId = personEntity?.Id,
+            PersonName = personEntity?.Name ?? NewContributionPersonName,
+            Amount = signedAmount,
+            Date = DateTime.Today,
+            Note = string.IsNullOrWhiteSpace(NewContributionNote)
+                ? (isWithdrawal ? "Retiro de fondos" : "Aporte de ahorro")
+                : NewContributionNote.Trim()
+        });
+
+        NewContributionAmount = 0m;
+        NewContributionNote = string.Empty;
+        await ReloadAllAsync();
+        await JS.InvokeVoidAsync("gastubisFocus.focusElement", "contributionAmountInput");
+    }
+
+    private async Task QuickContributeSuggestedAsync(string personName, decimal amount)
+    {
+        if (ActiveSavingsGoal == null || amount <= 0) return;
+        var personEntity = ActivePeople.FirstOrDefault(p => p.Name == personName);
+        await Service.AddSavingsContributionAsync(ActiveSavingsGoal.Id, new SavingsContribution
+        {
+            PersonId = personEntity?.Id,
+            PersonName = personName,
+            Amount = amount,
+            Date = DateTime.Today,
+            Note = "Cuota mensual sugerida"
+        });
+        await ReloadAllAsync();
+    }
+
+    private async Task HandleContributionKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter")
+        {
+            await AddContributionAsync(false);
+        }
+        else if (e.Key == "Escape")
+        {
+            CloseSavingsGoalDetail();
+        }
+    }
+
+    private async Task DeleteContributionAsync(int contributionId)
+    {
+        await Service.DeleteSavingsContributionAsync(contributionId);
+        await ReloadAllAsync();
+    }
+
+    private static string FormatGoalCurrency(decimal amount, string currency)
+    {
+        var prefix = currency == "USD" ? "US$ " : "$ ";
+        return prefix + amount.ToString("N0", new CultureInfo("es-AR"));
+    }
+
+    private void HandleCalendarDayKeyDown(KeyboardEventArgs e, DateTime date)
+    {
+        if (e.Key == "Enter")
+        {
+            SelectCalendarDay(date);
+        }
+    }
+
+    private void HandleShootRowKeyDown(KeyboardEventArgs e, MonthlyShoot shoot)
+    {
+        if (e.Key == "Enter")
+        {
+            ToggleInspectShoot(shoot);
+        }
+    }
+
+    private async Task HandleReservedRowKeyDown(KeyboardEventArgs e, Expense exp, int idx)
+    {
+        if (e.Key == "Enter")
+        {
+            await OpenExpenseDetail(exp, idx);
+        }
+    }
+
+    private void ToggleAddPersonForm()
+    {
+        EditingPerson = new PersonIncome
+        {
+            ColorHex = People.Count % 2 == 0 ? "#10b981" : "#f59e0b",
+            IsActive = true
+        };
+        ShowPersonForm = !ShowPersonForm;
+    }
+
+    private void EditPerson(PersonIncome p)
+    {
+        EditingPerson = new PersonIncome
+        {
+            Id = p.Id,
+            Name = p.Name,
+            MonthlyIncome = p.MonthlyIncome,
+            ColorHex = p.ColorHex,
+            IsActive = p.IsActive
+        };
+        ShowPersonForm = true;
+    }
+
+    private async Task SavePersonAsync()
+    {
+        if (string.IsNullOrWhiteSpace(EditingPerson.Name)) return;
+        await Service.SavePersonForMonthAsync(EditingPerson, CurrentYear, CurrentMonth);
+        ShowPersonForm = false;
+        await ReloadAllAsync();
+    }
+
+    private async Task DeletePersonAsync(int personId)
+    {
+        await Service.DeletePersonAsync(personId);
+        await ReloadAllAsync();
+    }
+
+    private async Task CreateShootAsync()
+    {
+        var shoot = await Service.CreateMonthlyShootAsync(CurrentYear, CurrentMonth, NewShootLabel, IncludeReservedInSummary);
+        NewShootLabel = string.Empty;
+        ShootFeedbackMessage = $"Shoot \"{shoot.Label}\" guardado en el calendario.";
+        await ReloadAllAsync();
+    }
+
+    private async Task HandleShootInputKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter")
+        {
+            await CreateShootAsync();
+        }
+    }
+
+    private void ToggleInspectShoot(MonthlyShoot shoot)
+    {
+        if (SelectedShoot?.Id == shoot.Id)
+        {
+            SelectedShoot = null;
+            SelectedShootData = null;
+            return;
+        }
+
+        SelectedShoot = shoot;
+        try
+        {
+            SelectedShootData = JsonSerializer.Deserialize<ShootSnapshotData>(shoot.SnapshotJson);
+        }
+        catch
+        {
+            SelectedShootData = null;
+        }
+    }
+
+    private async Task DeleteShootAsync(int shootId)
+    {
+        if (SelectedShoot?.Id == shootId)
+        {
+            SelectedShoot = null;
+            SelectedShootData = null;
+        }
+        await Service.DeleteShootAsync(shootId);
+        await ReloadAllAsync();
+    }
+
+    private static string FormatCurrency(decimal amount)
+    {
+        return "$ " + amount.ToString("N0", new CultureInfo("es-AR"));
+    }
+}
